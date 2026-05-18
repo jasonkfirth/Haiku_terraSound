@@ -1,0 +1,8 @@
+SubDir HAIKU_TOP src add-ons kernel drivers audio terra_sound_probe ;
+
+UsePrivateKernelHeaders ;
+UsePrivateHeaders i2c ;
+
+KernelAddon terra_sound_probe :
+	TerraSoundProbe.cpp
+;

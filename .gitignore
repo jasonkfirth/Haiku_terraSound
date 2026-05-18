@@ -1,0 +1,62 @@
+# Project: Haiku Terra Sound
+#
+# Purpose:
+#   Keep local build artifacts and tool output out of source control.
+#
+# Responsibilities:
+#   - Ignore host and VM temporary build output directories
+#   - Ignore produced binaries, packages, logs, and cache files
+#   - Ignore editor/temp artifacts
+#
+# This file intentionally does NOT contain:
+#   - source exclusions
+#   - repo configuration files
+
+# Generated build trees used by local build and packaging scripts.
+/build/
+/out/
+/build_scripts/*/run/
+/build_scripts/*/cache/
+/build_scripts/*/logs/
+/build_scripts/*/packages/
+
+# Downloaded/upstream and generated Haiku sources/builds created for local builds.
+/third_party/upstream/buildtools/
+/third_party/upstream/haiku/generated/
+/third_party/upstream/haiku/build/
+
+# Keep generated build directories from local configure/bootstrap runs.
+/third_party/upstream/haiku/generated.*/*
+
+# Common generated/binary artifacts.
+*.a
+*.app
+*.bin
+*.dll
+*.exe
+*.hpkg
+*.obj
+*.o
+*.out
+*.so
+*.so.*
+*.d
+*.dSYM
+
+# Packaging/test artifacts.
+*.deb
+*.ddeb
+*.rpm
+*.txz
+
+# Temporary and cache files.
+*.cache
+*.dmp
+*.log
+*.tmp
+*~
+*.swp
+*.swo
+*.pid
+
+# end of .gitignore

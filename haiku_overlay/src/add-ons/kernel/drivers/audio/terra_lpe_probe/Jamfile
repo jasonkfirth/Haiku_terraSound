@@ -1,0 +1,7 @@
+SubDir HAIKU_TOP src add-ons kernel drivers audio terra_lpe_probe ;
+
+UsePrivateKernelHeaders ;
+
+KernelAddon terra_lpe_probe :
+	TerraLpeProbe.cpp
+;
