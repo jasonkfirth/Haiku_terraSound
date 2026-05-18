@@ -47,6 +47,7 @@
 #define TERRA_SST_COPY_FLAG_IRAM 0x00000001
 #define TERRA_SST_COPY_FLAG_DRAM 0x00000002
 #define TERRA_SST_COPY_FLAG_DDR 0x00000004
+#define TERRA_SST_COPY_FLAG_LINUX_LOAD 0x00100000
 #define TERRA_SST_COPY_FLAG_SAFE_IMAGE 0x00200000
 #define TERRA_SST_COPY_FLAG_SESSION_COPY 0x00400000
 #define TERRA_SST_COPY_FLAG_MAP_ONLY 0x00800000
@@ -160,6 +161,29 @@ parse_copy_flags(const char* text)
 	if (strcmp(text, "reset-only") == 0)
 		return TERRA_SST_COPY_FLAG_RESET_FIRST;
 
+	if (strcmp(text, "linux-copy") == 0
+			|| strcmp(text, "linux-reference-copy") == 0
+			|| strcmp(text, "linux-shape-copy") == 0) {
+		return TERRA_SST_COPY_FLAG_RESET_FIRST | TERRA_SST_COPY_FLAG_ALL
+			| TERRA_SST_COPY_FLAG_LINUX_LOAD;
+	}
+
+	if (strcmp(text, "linux-load") == 0
+			|| strcmp(text, "linux-reference-load") == 0
+			|| strcmp(text, "linux-shape-load") == 0) {
+		return TERRA_SST_COPY_FLAG_RESET_FIRST | TERRA_SST_COPY_FLAG_ALL
+			| TERRA_SST_COPY_FLAG_LINUX_LOAD
+			| TERRA_SST_COPY_FLAG_START_AFTER;
+	}
+
+	if (strcmp(text, "linux-ssp") == 0
+			|| strcmp(text, "linux-reference-ssp") == 0) {
+		return TERRA_SST_COPY_FLAG_RESET_FIRST | TERRA_SST_COPY_FLAG_ALL
+			| TERRA_SST_COPY_FLAG_LINUX_LOAD
+			| TERRA_SST_COPY_FLAG_START_AFTER
+			| TERRA_SST_COPY_FLAG_CONFIGURE_SSP;
+	}
+
 	if (strcmp(text, "safe-image") == 0
 			|| strcmp(text, "copy-safe-image") == 0
 			|| strcmp(text, "safe-image-through") == 0
@@ -258,6 +282,12 @@ parse_copy_flags(const char* text)
 			| TERRA_SST_COPY_FLAG_CONFIGURE_SSP;
 	}
 
+	if (strcmp(text, "ssp-only") == 0
+			|| strcmp(text, "post-ssp") == 0
+			|| strcmp(text, "configure-ssp-only") == 0) {
+		return TERRA_SST_COPY_FLAG_CONFIGURE_SSP;
+	}
+
 	if (strcmp(text, "route") == 0
 			|| strcmp(text, "route-playback") == 0) {
 		return TERRA_SST_COPY_FLAG_RESET_FIRST | TERRA_SST_COPY_FLAG_ALL
@@ -336,6 +366,13 @@ parse_copy_flags(const char* text)
 }
 
 
+static int
+mode_is_header_only(uint32_t copyFlags)
+{
+	return copyFlags == TERRA_SST_COPY_FLAG_CONFIGURE_SSP;
+}
+
+
 /* ------------------------------------------------------------------------- */
 /* Entry point                                                               */
 /* ------------------------------------------------------------------------- */
@@ -351,6 +388,7 @@ main(int argc, char** argv)
 	size_t firmwareSize;
 	size_t requestSize;
 	uint32_t copyFlags;
+	int headerOnly;
 	uint32_t selectedBlock;
 	uint32_t byteLimit;
 	uint32_t byteOffset;
@@ -371,15 +409,21 @@ main(int argc, char** argv)
 		fprintf(stderr, "copy mode must be iram, dram, ddr, iram+dram, "
 			"all, validate-firmware, reset-only, map-only-iram, "
 			"stage-iram, stage-dram, stage-ddr, safe-image, "
-			"copy-firmware, boot-firmware, configure-ssp, "
+			"linux-copy, linux-reference-copy, linux-load, linux-ssp, "
+			"copy-firmware, boot-firmware, configure-ssp, ssp-only, "
 			"route-playback, alloc-stream, start-stream, or tone.\n");
 		return 1;
 	}
 
-	error = load_file(firmwarePath, &firmware, &firmwareSize);
-	if (error != 0) {
-		fprintf(stderr, "%s: %s\n", firmwarePath, strerror(error));
-		return 1;
+	headerOnly = mode_is_header_only(copyFlags);
+	firmware = NULL;
+	firmwareSize = 0;
+	if (!headerOnly) {
+		error = load_file(firmwarePath, &firmware, &firmwareSize);
+		if (error != 0) {
+			fprintf(stderr, "%s: %s\n", firmwarePath, strerror(error));
+			return 1;
+		}
 	}
 
 	requestSize = sizeof(terra_sst_copy_request) + firmwareSize;
@@ -396,11 +440,13 @@ main(int argc, char** argv)
 	request->magic = TERRA_SST_COPY_MAGIC;
 	request->flags = copyFlags;
 	request->firmwareSize = static_cast<uint32_t>(firmwareSize);
-	request->selectedBlock = selectedBlock;
-	request->byteLimit = byteLimit;
-	request->byteOffset = byteOffset;
-	memcpy(requestBuffer + sizeof(terra_sst_copy_request), firmware,
-		firmwareSize);
+	request->selectedBlock = headerOnly ? 0xffffffff : selectedBlock;
+	request->byteLimit = headerOnly ? 0xffffffff : byteLimit;
+	request->byteOffset = headerOnly ? 0 : byteOffset;
+	if (firmwareSize != 0) {
+		memcpy(requestBuffer + sizeof(terra_sst_copy_request), firmware,
+			firmwareSize);
+	}
 
 	fd = open(devicePath, O_WRONLY);
 	if (fd < 0) {

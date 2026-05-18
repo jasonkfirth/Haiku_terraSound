@@ -64,12 +64,16 @@ Primary upstream source URLs:
 | Firmware signature | `$SST` | Haiku parser and Linux SST headers |
 | Firmware size | `701694` bytes total | Haiku parser |
 | Module count | `1` | Haiku parser |
-| Copy method | explicit 32-bit stores | Linux `__iowrite32_copy()` behavior |
+| Copy method | explicit 32-bit stores, `size / 4` words | Linux `memcpy32_toio()` calls `__iowrite32_copy(..., count / 4)` |
 | Mandatory precondition | SHIM reset before IRAM/DRAM/DDR writes | Haiku target experiments |
 | DCCM DDR base | physical DDR resource, `0x20000000` | Haiku ACPI plus Linux `ctx->ddr_base` |
 | Init IPC | firmware raises large message ID `0x01` | Haiku target IPC capture |
 | Receive mailbox | mailbox base + `0x400` | Linux mailbox layout and Haiku correction |
 | IRQ policy | keep busy interrupt masked until real IRQ handler exists | Haiku stability requirement |
+| Resource ownership | LPE firmware mappings belong under `808622A8` attachment | Linux `sst_acpi.c` maps resources from the LPE ACPI device |
+| Diagnostic linux-load policy | preserve Linux firmware semantics, not raw persistent mapping | `2026-05-18-linux-word-count-1` after persistent mapping and padded-tail panics |
+| Firmware ownership | cache firmware in kernel context before loading | Linux `request_firmware()` plus `ctx->fw_in_mem` |
+| Post-boot operations | header-only once firmware is running | Avoid re-entering firmware parser/copy path for SSP diagnostics |
 
 ## RT5650 evidence to gather next
 
@@ -109,6 +113,9 @@ Do not port code from Windows binaries.
 | `safe-image` | reset and known-safe block copies in the same request |
 | `safe-image-through N` | diagnostic safe-image copy through block `N` |
 | `boot-firmware` | reset plus full firmware copy |
+| `linux-copy` | reset in same request, firmware-table order, 32-bit MMIO copy, full payloads |
+| `linux-load` | `linux-copy`, DCCM physical DDR base, DSP start, firmware init IPC wait |
+| `ssp-only` | firmware already running and init IPC already acknowledged |
 | `configure-ssp` | firmware boot and init IPC acknowledgement |
 | `route-playback` | SSP configured |
 | `alloc-stream` | route selected |

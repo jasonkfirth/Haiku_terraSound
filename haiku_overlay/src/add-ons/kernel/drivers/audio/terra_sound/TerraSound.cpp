@@ -99,12 +99,12 @@
 #define TERRASOUND_REGISTER_SNAPSHOT_WORDS 16
 
 #define TERRASOUND_EXPECTED_FW_SIZE 701694
-#define TERRA_SOUND_BUILD_TAG "2026-05-17-safe-image-stop-1"
+#define TERRA_SOUND_BUILD_TAG "2026-05-18-selected-linux-copy-1"
 #define TERRA_SST_MMIO_WORD_BYTES 4U
 #define TERRA_SST_MMIO_WORD_MASK (TERRA_SST_MMIO_WORD_BYTES - 1U)
 #define TERRA_SST_COPY_CHUNK_BYTES 4096U
-#define TERRA_SST_DDR_COPY_CHUNK_BYTES 32U
-#define TERRA_SST_DDR_COPY_PAUSE_US 1000
+#define TERRA_SST_DDR_COPY_CHUNK_BYTES TERRA_SST_COPY_CHUNK_BYTES
+#define TERRA_SST_DDR_COPY_PAUSE_US 0
 #define TERRA_SST_DRAM_SAFE_WRITE_WINDOW_BYTES 4096U
 #define TERRA_SST_DRAM_FAULT_WINDOW_START 0x0000a120U
 #define TERRA_SST_DRAM_FAULT_WINDOW_SIZE 0x00001000U
@@ -131,6 +131,7 @@
 #define TERRA_SST_COPY_FLAG_IRAM 0x00000001
 #define TERRA_SST_COPY_FLAG_DRAM 0x00000002
 #define TERRA_SST_COPY_FLAG_DDR 0x00000004
+#define TERRA_SST_COPY_FLAG_LINUX_LOAD 0x00100000
 #define TERRA_SST_COPY_FLAG_SAFE_IMAGE 0x00200000
 #define TERRA_SST_COPY_FLAG_SESSION_COPY 0x00400000
 #define TERRA_SST_COPY_FLAG_MAP_ONLY 0x00800000
@@ -147,6 +148,7 @@
 		| TERRA_SST_COPY_FLAG_DDR)
 #define TERRA_SST_COPY_FLAG_VALID \
 	(TERRA_SST_COPY_FLAG_ALL | TERRA_SST_COPY_FLAG_RESET_FIRST \
+		| TERRA_SST_COPY_FLAG_LINUX_LOAD \
 		| TERRA_SST_COPY_FLAG_SAFE_IMAGE \
 		| TERRA_SST_COPY_FLAG_SESSION_COPY \
 		| TERRA_SST_COPY_FLAG_MAP_ONLY \
@@ -183,6 +185,13 @@
 #define TERRA_SST_PLAN_STAGE_MODULE_END 13
 #define TERRA_SST_PLAN_STAGE_IMAGE_END 14
 #define TERRA_SST_PLAN_STAGE_DONE 0xffffffffU
+
+#define TERRA_SST_STATE_EMPTY 0
+#define TERRA_SST_STATE_FIRMWARE_CACHED 1
+#define TERRA_SST_STATE_RESET 2
+#define TERRA_SST_STATE_FIRMWARE_COPIED 3
+#define TERRA_SST_STATE_FIRMWARE_RUNNING 4
+#define TERRA_SST_STATE_SSP_CONFIGURED 5
 
 
 /* ------------------------------------------------------------------------- */
@@ -432,6 +441,16 @@ static uint64 sLastFirmwareMapVirtual;
 static uint64 sLastFirmwareMapSize;
 static uint64 sLastFirmwareWriteVirtual;
 static uint32 sLastFirmwareMapPageOffset;
+static area_id sSstIramArea = B_ERROR;
+static area_id sSstDramArea = B_ERROR;
+static area_id sSstDdrArea = B_ERROR;
+static volatile uint8* sSstIram;
+static volatile uint8* sSstDram;
+static volatile uint8* sSstDdr;
+static uint8* sCachedFirmware;
+static size_t sCachedFirmwareSize;
+static status_t sLastFirmwareCacheStatus = B_NO_INIT;
+static uint32 sSstRuntimeState = TERRA_SST_STATE_EMPTY;
 
 /*
     DDR fault windows
@@ -647,6 +666,9 @@ read_uint32_le_padded(const uint8* bytes, size_t byteCount)
 {
 	uint32 value = 0;
 
+	if (bytes == NULL || reinterpret_cast<addr_t>(bytes) < B_PAGE_SIZE)
+		return 0;
+
 	if (byteCount > 0)
 		value |= static_cast<uint32>(bytes[0]);
 	if (byteCount > 1)
@@ -795,6 +817,8 @@ read_firmware_uint32_le(const uint8* firmware, size_t firmwareSize,
 	size_t offset, uint32* value)
 {
 	const uint8* source;
+	addr_t firmwareAddress;
+	addr_t sourceAddress;
 
 	if (firmware == NULL || value == NULL)
 		return B_BAD_VALUE;
@@ -810,7 +834,18 @@ read_firmware_uint32_le(const uint8* firmware, size_t firmwareSize,
 		return B_BAD_VALUE;
 	}
 
+	firmwareAddress = reinterpret_cast<addr_t>(firmware);
+	if (firmwareAddress < B_PAGE_SIZE)
+		return B_BAD_ADDRESS;
+
+	if (offset > ~firmwareAddress)
+		return B_BAD_ADDRESS;
+
 	source = firmware + offset;
+	sourceAddress = reinterpret_cast<addr_t>(source);
+	if (sourceAddress < B_PAGE_SIZE || sourceAddress < firmwareAddress)
+		return B_BAD_ADDRESS;
+
 	*value = static_cast<uint32>(source[0])
 		| (static_cast<uint32>(source[1]) << 8)
 		| (static_cast<uint32>(source[2]) << 16)
@@ -983,6 +1018,97 @@ get_firmware_block_memory(uint32 blockType, phys_addr_t* base, uint32* limit,
 
 		default:
 			return B_BAD_VALUE;
+	}
+}
+
+
+static void
+unmap_sst_firmware_memory(void)
+{
+	if (sSstDdrArea >= B_OK) {
+		delete_area(sSstDdrArea);
+		sSstDdrArea = B_ERROR;
+		sSstDdr = NULL;
+	}
+
+	if (sSstDramArea >= B_OK) {
+		delete_area(sSstDramArea);
+		sSstDramArea = B_ERROR;
+		sSstDram = NULL;
+	}
+
+	if (sSstIramArea >= B_OK) {
+		delete_area(sSstIramArea);
+		sSstIramArea = B_ERROR;
+		sSstIram = NULL;
+	}
+}
+
+
+static status_t TERRA_MAYBE_UNUSED
+ensure_sst_firmware_memory_mapped(void)
+{
+	status_t status;
+
+	/*
+	    Linux maps the SST IRAM, DRAM, and DDR resources once during ACPI
+	    probe and then copies firmware through those stable __iomem pointers.
+	    The diagnostic Terra loader used to map and unmap physical windows for
+	    each request. That made bring-up convenient, but it is not the Linux
+	    shape and it repeatedly exposed DDR page faults. Keep the persistent
+	    mapping behind explicit firmware-load operations for now.
+	*/
+	if (sSstIramArea < B_OK) {
+		status = map_volatile_physical_memory("terra_sst_iram_resource",
+			TERRA_SST_LPE_HOST_BASE + TERRA_SST_IRAM_OFFSET,
+			TERRA_SST_IRAM_SIZE, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA,
+			&sSstIram);
+		if (status < B_OK)
+			return status;
+
+		sSstIramArea = status;
+	}
+
+	if (sSstDramArea < B_OK) {
+		status = map_volatile_physical_memory("terra_sst_dram_resource",
+			TERRA_SST_LPE_HOST_BASE + TERRA_SST_DRAM_OFFSET,
+			TERRA_SST_DRAM_SIZE, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA,
+			&sSstDram);
+		if (status < B_OK)
+			return status;
+
+		sSstDramArea = status;
+	}
+
+	if (sSstDdrArea < B_OK) {
+		status = map_volatile_physical_memory("terra_sst_ddr_resource",
+			TERRA_SST_DDR_HOST_BASE, TERRA_SST_DDR_HOST_SIZE,
+			B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &sSstDdr);
+		if (status < B_OK)
+			return status;
+
+		sSstDdrArea = status;
+	}
+
+	return B_OK;
+}
+
+
+static volatile uint8*
+firmware_resource_base_for_type(uint32 blockType)
+{
+	switch (blockType) {
+		case TERRA_SST_RAM_IRAM:
+			return sSstIram;
+
+		case TERRA_SST_RAM_DRAM:
+			return sSstDram;
+
+		case TERRA_SST_RAM_DDR:
+			return sSstDdr;
+
+		default:
+			return NULL;
 	}
 }
 
@@ -1265,6 +1391,16 @@ validate_firmware_mapping(volatile uint8* mappedBase, size_t mappedSize,
 
 
 static void
+free_cached_firmware(void)
+{
+	free(sCachedFirmware);
+	sCachedFirmware = NULL;
+	sCachedFirmwareSize = 0;
+	sSstRuntimeState = TERRA_SST_STATE_EMPTY;
+}
+
+
+static void
 add_firmware_plan_totals(uint32 blockType, uint32 blockRamOffset,
 	uint32 blockSize)
 {
@@ -1302,9 +1438,12 @@ build_sst_firmware_copy_plan(const uint8* firmware, size_t firmwareSize,
 	uint32 moduleCount;
 	size_t cursor;
 	status_t status;
+	bool safeImage;
 
 	if (firmware == NULL)
 		return B_BAD_VALUE;
+
+	safeImage = (copyFlags & TERRA_SST_COPY_FLAG_SAFE_IMAGE) != 0;
 
 	sLastFirmwarePlanStatus = B_BUSY;
 	sLastFirmwarePlanModules = 0;
@@ -1446,7 +1585,8 @@ build_sst_firmware_copy_plan(const uint8* firmware, size_t firmwareSize,
 
 			sLastFirmwarePlanBlocks++;
 			selected = selectedBlock == 0xffffffff
-				|| blockIndex == selectedBlock;
+				|| (safeImage && blockIndex <= selectedBlock)
+				|| (!safeImage && blockIndex == selectedBlock);
 			if (selected)
 				sLastFirmwarePlanSelectedBlocks++;
 
@@ -1513,10 +1653,15 @@ copy_firmware_block(const uint8* firmware, size_t firmwareSize,
 	uint32 chunkLimit;
 	status_t status;
 	bool ddrCopy;
+	bool linuxLoad;
+	bool persistentMapping;
 	bool zeroFill;
 
 	if (firmware == NULL)
 		return B_BAD_VALUE;
+
+	linuxLoad = (copyFlags & TERRA_SST_COPY_FLAG_LINUX_LOAD) != 0;
+	persistentMapping = false;
 
 	if (!should_copy_firmware_block(blockType, copyFlags))
 		return B_OK;
@@ -1548,8 +1693,23 @@ copy_firmware_block(const uint8* firmware, size_t firmwareSize,
 	if (size == 0)
 		return B_OK;
 
+	if (linuxLoad) {
+		/*
+		    Linux's memcpy32_toio() passes count / 4 to
+		    __iowrite32_copy(). That means odd firmware block tails are not
+		    copied as a padded final dword. The previous linux-reference build
+		    invented that padded write and the target panicked inside the
+		    source-word helper. Keep this mode literal: only complete firmware
+		    dwords are copied.
+		*/
+		size &= ~TERRA_SST_MMIO_WORD_MASK;
+		sLastFirmwareCopyProgressTarget = size;
+		if (size == 0)
+			return B_OK;
+	}
+
 	zeroFill = false;
-	if ((copyFlags & TERRA_SST_COPY_FLAG_MAP_ONLY) == 0) {
+	if (!linuxLoad && (copyFlags & TERRA_SST_COPY_FLAG_MAP_ONLY) == 0) {
 		uint32 zeroFillWriteSize;
 
 		status = get_firmware_zero_fill_write_size(firmware, firmwareSize,
@@ -1570,7 +1730,8 @@ copy_firmware_block(const uint8* firmware, size_t firmwareSize,
 		}
 	}
 
-	if (blockType == TERRA_SST_RAM_DDR
+	if (!linuxLoad
+			&& blockType == TERRA_SST_RAM_DDR
 			&& (copyFlags & TERRA_SST_COPY_FLAG_MAP_ONLY) == 0) {
 		status = limit_known_safe_ddr_write_size(ramOffset, size,
 			byteOffset, &size);
@@ -1598,7 +1759,8 @@ copy_firmware_block(const uint8* firmware, size_t firmwareSize,
 	    boundary. This lets initialized DRAM block 16 and the known-good block
 	    17 zero-fill prefix proceed without reopening the crash window.
 	*/
-	if (blockType == TERRA_SST_RAM_DRAM
+	if (!linuxLoad
+			&& blockType == TERRA_SST_RAM_DRAM
 			&& accessSize > TERRA_SST_DRAM_SAFE_WRITE_WINDOW_BYTES
 			&& !zeroFill) {
 		uint32 dramEnd;
@@ -1611,13 +1773,13 @@ copy_firmware_block(const uint8* firmware, size_t firmwareSize,
 			return B_NOT_ALLOWED;
 	}
 
-	if (blockType == TERRA_SST_RAM_DRAM) {
+	if (!linuxLoad && blockType == TERRA_SST_RAM_DRAM) {
 		status = validate_dram_safe_access_range(ramOffset, accessSize);
 		if (status != B_OK)
 			return status;
 	}
 
-	if (blockType == TERRA_SST_RAM_DDR) {
+	if (!linuxLoad && blockType == TERRA_SST_RAM_DDR) {
 		/*
 		    Target evidence from build 2026-05-17-block-map-1:
 
@@ -1644,7 +1806,7 @@ copy_firmware_block(const uint8* firmware, size_t firmwareSize,
 			return status;
 	}
 
-	if ((copyFlags & TERRA_SST_COPY_FLAG_MAP_ONLY) == 0) {
+	if (!linuxLoad && (copyFlags & TERRA_SST_COPY_FLAG_MAP_ONLY) == 0) {
 		status = validate_firmware_write_window(size);
 		if (status != B_OK)
 			return status;
@@ -1664,11 +1826,16 @@ copy_firmware_block(const uint8* firmware, size_t firmwareSize,
 	    behavior with explicit 32-bit stores instead of a generic memcpy(),
 	    because these targets are device memory, not ordinary RAM.
 
-	    Earlier Terra builds mapped and unmapped every copy chunk. Haiku's
-	    supported audio drivers tend to keep the hardware mapping stable while
-	    operating on the memory behind it. Map the selected firmware block once,
-	    then copy through that mapping in bounded chunks so progress reporting
-	    remains useful.
+	    The linux-load mode intentionally means "Linux firmware semantics",
+	    not "try every Linux implementation detail in a half-attached Haiku
+	    diagnostic driver". Linux maps resources during the 808622A8 ACPI
+	    probe, after the OS owns that device. Terra does not own the LPEA node
+	    yet, and the persistent raw-mapping experiment crashed the target.
+
+	    Until this driver attaches to the LPE ACPI device directly, keep the
+	    proven Haiku-safe block mapping shape while preserving the Linux copy
+	    semantics: reset in the same request, table order, and complete
+	    32-bit firmware words only.
 	*/
 	physicalAddress = base + ramOffset;
 	if (physicalAddress < base)
@@ -1694,22 +1861,40 @@ copy_firmware_block(const uint8* firmware, size_t firmwareSize,
 		mappedSize = roundedSize;
 	}
 
-	area = map_volatile_physical_memory(name, mappedPhysicalAddress,
-		mappedSize, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &mappedBase);
-	sLastFirmwareMapPhysical = static_cast<uint64>(mappedPhysicalAddress);
-	sLastFirmwareMapSize = static_cast<uint64>(mappedSize);
-	sLastFirmwareMapPageOffset = static_cast<uint32>(pageOffset);
-	if (area < B_OK) {
-		sLastFirmwareMapStatus = area;
-		return area;
+	if (persistentMapping) {
+		mappedBase = firmware_resource_base_for_type(blockType);
+		if (mappedBase == NULL)
+			return B_NO_INIT;
+
+		area = B_ERROR;
+		mappedPhysicalAddress = base;
+		pageOffset = static_cast<size_t>(ramOffset);
+		mappedSize = static_cast<size_t>(limit);
+		sLastFirmwareMapPhysical = static_cast<uint64>(mappedPhysicalAddress);
+		sLastFirmwareMapSize = static_cast<uint64>(mappedSize);
+		sLastFirmwareMapPageOffset = static_cast<uint32>(pageOffset);
+		sLastFirmwareMapVirtual = reinterpret_cast<addr_t>(
+			const_cast<uint8*>(mappedBase));
+	} else {
+		area = map_volatile_physical_memory(name, mappedPhysicalAddress,
+			mappedSize, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &mappedBase);
+		sLastFirmwareMapPhysical = static_cast<uint64>(mappedPhysicalAddress);
+		sLastFirmwareMapSize = static_cast<uint64>(mappedSize);
+		sLastFirmwareMapPageOffset = static_cast<uint32>(pageOffset);
+		if (area < B_OK) {
+			sLastFirmwareMapStatus = area;
+			return area;
+		}
+
+		sLastFirmwareMapVirtual = reinterpret_cast<addr_t>(
+			const_cast<uint8*>(mappedBase));
 	}
 
-	sLastFirmwareMapVirtual = reinterpret_cast<addr_t>(
-		const_cast<uint8*>(mappedBase));
 	status = validate_firmware_mapping(mappedBase, mappedSize, pageOffset);
 	if (status != B_OK) {
 		sLastFirmwareMapStatus = status;
-		delete_area(area);
+		if (!persistentMapping)
+			delete_area(area);
 		return status;
 	}
 	sLastFirmwareMapStatus = B_OK;
@@ -1751,20 +1936,23 @@ copy_firmware_block(const uint8* firmware, size_t firmwareSize,
 
 			if (blockByteOffset > accessSize) {
 				sLastFirmwareMapStatus = B_BAD_ADDRESS;
-				delete_area(area);
+				if (!persistentMapping)
+					delete_area(area);
 				return B_BAD_ADDRESS;
 			}
 
 			mappedWriteOffset = pageOffset + blockByteOffset;
 			if (mappedWriteOffset > mappedSize - sizeof(uint32)) {
 				sLastFirmwareMapStatus = B_BAD_ADDRESS;
-				delete_area(area);
+				if (!persistentMapping)
+					delete_area(area);
 				return B_BAD_ADDRESS;
 			}
 
 			if ((mappedWriteOffset % sizeof(uint32)) != 0) {
 				sLastFirmwareMapStatus = B_BAD_ADDRESS;
-				delete_area(area);
+				if (!persistentMapping)
+					delete_area(area);
 				return B_BAD_ADDRESS;
 			}
 
@@ -1774,10 +1962,21 @@ copy_firmware_block(const uint8* firmware, size_t firmwareSize,
 			/*
 			    The complete block range was checked before the first hardware
 			    write. Keep the hardware-copy loop as close to Linux's
-			    __iowrite32_copy() model as possible: read from the validated
-			    kernel-owned image and write the target word, without calling
-			    back into the parser/bounds-check helpers for every word.
+			    __iowrite32_copy() model as possible: read a complete dword
+			    from the validated kernel-owned image and write the target word.
+
+			    Do not use read_uint32_le_padded() here. It exists for short
+			    mailbox payloads, but firmware memory copies must never invent
+			    bytes past the firmware block. Linux passes count / 4 to the
+			    low-level I/O copy helper, so odd tails are simply not written.
 			*/
+			if (payloadBytes != TERRA_SST_MMIO_WORD_BYTES) {
+				sLastFirmwareMapStatus = B_BAD_VALUE;
+				if (!persistentMapping)
+					delete_area(area);
+				return B_BAD_VALUE;
+			}
+
 			sourceReadOffset = sourceOffset
 				+ static_cast<size_t>(blockByteOffset);
 			if (sourceReadOffset < sourceOffset
@@ -1785,12 +1984,23 @@ copy_firmware_block(const uint8* firmware, size_t firmwareSize,
 					|| static_cast<size_t>(payloadBytes)
 						> firmwareSize - sourceReadOffset) {
 				sLastFirmwareMapStatus = B_BAD_VALUE;
-				delete_area(area);
+				if (!persistentMapping)
+					delete_area(area);
 				return B_BAD_VALUE;
 			}
 
 			source = firmware + sourceReadOffset;
-			value = read_uint32_le_padded(source, payloadBytes);
+			if (reinterpret_cast<addr_t>(source) < B_PAGE_SIZE) {
+				sLastFirmwareMapStatus = B_BAD_ADDRESS;
+				if (!persistentMapping)
+					delete_area(area);
+				return B_BAD_ADDRESS;
+			}
+
+			value = static_cast<uint32>(source[0])
+				| (static_cast<uint32>(source[1]) << 8)
+				| (static_cast<uint32>(source[2]) << 16)
+				| (static_cast<uint32>(source[3]) << 24);
 
 			*sst_mmio32(mappedBase,
 				static_cast<uint32>(mappedWriteOffset)) = value;
@@ -1801,11 +2011,12 @@ copy_firmware_block(const uint8* firmware, size_t firmwareSize,
 		}
 
 		copiedBytes += chunkSize;
-		if (ddrCopy)
+		if (ddrCopy && TERRA_SST_DDR_COPY_PAUSE_US > 0)
 			snooze(TERRA_SST_DDR_COPY_PAUSE_US);
 	}
 
-	delete_area(area);
+	if (!persistentMapping)
+		delete_area(area);
 	return B_OK;
 }
 
@@ -2964,15 +3175,49 @@ copy_sst_firmware_image(const uint8* firmware, size_t firmwareSize,
 	uint32 ddrEnd = 0;
 	status_t status;
 	bool dryRun;
+	bool linuxLoad;
 	bool sessionCopy;
 	bool safeImage;
+
+	if (copyFlags == TERRA_SST_COPY_FLAG_CONFIGURE_SSP) {
+		/*
+		    Isolated SSP diagnostic
+
+		    linux-reference-load now proves the corrected firmware copy and
+		    firmware-init IPC path. Re-copying the firmware while adding the
+		    SSP command has produced copy-path KDLs, which hides the question
+		    we actually need answered: is the SBA_HW_SET_SSP IPC safe?
+
+		    This operation intentionally does not parse or copy firmware and
+		    should normally be sent as a header-only request. It may only run
+		    after a previous request in this boot has loaded the firmware and
+		    acknowledged init IPC.
+		*/
+		if (firmwareSize != 0 || selectedBlock != 0xffffffff
+				|| byteLimit != 0xffffffff || byteOffset != 0) {
+			return B_BAD_VALUE;
+		}
+
+		if (sLastShimStartStatus != B_OK || sLastIpcAckStatus != B_OK)
+			return B_NOT_ALLOWED;
+
+		sLastFirmwareCopyFlags = copyFlags;
+		sLastFirmwareSelectedBlock = selectedBlock;
+		sLastFirmwareCopyStatus = B_OK;
+		status = post_sst_configure_ssp_ipc();
+		if (status == B_OK)
+			sSstRuntimeState = TERRA_SST_STATE_SSP_CONFIGURED;
+		return status;
+	}
 
 	if (firmware == NULL)
 		return B_BAD_VALUE;
 
 	dryRun = (copyFlags & TERRA_SST_COPY_FLAG_DRY_RUN) != 0;
+	linuxLoad = (copyFlags & TERRA_SST_COPY_FLAG_LINUX_LOAD) != 0;
 	sessionCopy = (copyFlags & TERRA_SST_COPY_FLAG_SESSION_COPY) != 0;
 	safeImage = (copyFlags & TERRA_SST_COPY_FLAG_SAFE_IMAGE) != 0;
+
 	if ((copyFlags & ~TERRA_SST_COPY_FLAG_VALID) != 0
 			|| ((copyFlags & TERRA_SST_COPY_FLAG_ALL) == 0
 				&& (copyFlags & TERRA_SST_COPY_FLAG_START_AFTER) == 0
@@ -3011,13 +3256,28 @@ copy_sst_firmware_image(const uint8* firmware, size_t firmwareSize,
 				|| (copyFlags & TERRA_SST_COPY_FLAG_IPC_VERSION) != 0
 				|| (copyFlags & TERRA_SST_COPY_FLAG_ALLOC_STREAM) != 0
 				|| (copyFlags & TERRA_SST_COPY_FLAG_START_STREAM) != 0
-				|| (copyFlags & TERRA_SST_COPY_FLAG_CONFIGURE_SSP) != 0
 				|| (copyFlags & TERRA_SST_COPY_FLAG_ROUTE_PLAYBACK) != 0)) {
 		return B_BAD_VALUE;
 	}
 
 	if (sessionCopy && sLastShimResetStatus != B_OK)
 		return B_NOT_ALLOWED;
+
+	if (linuxLoad
+			&& (selectedBlock != 0xffffffff
+				|| byteLimit != 0xffffffff
+				|| byteOffset != 0
+				|| (copyFlags & TERRA_SST_COPY_FLAG_ALL)
+					!= TERRA_SST_COPY_FLAG_ALL
+				|| (copyFlags & TERRA_SST_COPY_FLAG_RESET_FIRST) == 0
+				|| (copyFlags & TERRA_SST_COPY_FLAG_SESSION_COPY) != 0
+				|| (copyFlags & TERRA_SST_COPY_FLAG_MAP_ONLY) != 0
+				|| (copyFlags & TERRA_SST_COPY_FLAG_DRY_RUN) != 0
+				|| (copyFlags & TERRA_SST_COPY_FLAG_ALLOC_STREAM) != 0
+				|| (copyFlags & TERRA_SST_COPY_FLAG_START_STREAM) != 0
+				|| (copyFlags & TERRA_SST_COPY_FLAG_ROUTE_PLAYBACK) != 0)) {
+		return B_BAD_VALUE;
+	}
 
 	if (safeImage
 			&& (byteLimit != 0xffffffff
@@ -3047,6 +3307,7 @@ copy_sst_firmware_image(const uint8* firmware, size_t firmwareSize,
 	if (!dryRun
 			&& (copyFlags & TERRA_SST_COPY_FLAG_MAP_ONLY) == 0
 			&& !safeImage
+			&& !linuxLoad
 			&& (copyFlags & TERRA_SST_COPY_FLAG_DDR) != 0
 			&& selectedBlock == 0xffffffff) {
 		return B_NOT_ALLOWED;
@@ -3054,10 +3315,10 @@ copy_sst_firmware_image(const uint8* firmware, size_t firmwareSize,
 
 	/*
 	    Broad hardware-copy modes are not safe on Terra yet. Selected block 15
-	    and selected DRAM blocks gave useful evidence, but broad copy-dram and
-	    broad copy-iram each reached KDL-class failures. Keep the broad parser
-	    and map-only paths available, but require a selected block for any
-	    operation that writes SST memory.
+	    and selected DRAM blocks gave useful evidence, but broad copy-only
+	    Linux-load still reaches KDL before the DSP is even started. Keep the
+	    broad parser and map-only paths available, but require a selected block
+	    for any operation that writes SST memory.
 	*/
 	if (!dryRun
 			&& (copyFlags & TERRA_SST_COPY_FLAG_MAP_ONLY) == 0
@@ -3133,10 +3394,20 @@ copy_sst_firmware_image(const uint8* firmware, size_t firmwareSize,
 		return B_BAD_VALUE;
 	}
 
+	/*
+	    The Linux reference path maps firmware memory during ACPI probe, but
+	    that is only safe after the OS has attached to the 808622A8 LPE device.
+	    This diagnostic driver still publishes from the codec side and uses
+	    explicit legacy writes for bring-up. Keep linux-load on the proven
+	    per-block mapping path until LPEA is a real Haiku-owned driver node.
+	*/
+
 	if (!dryRun && (copyFlags & TERRA_SST_COPY_FLAG_RESET_FIRST) != 0) {
 		status = reset_sst_dsp_for_firmware_copy();
 		if (status != B_OK)
 			return status;
+
+		sSstRuntimeState = TERRA_SST_STATE_RESET;
 	}
 
 	cursor = sizeof(terra_sst_fw_header);
@@ -3235,7 +3506,7 @@ copy_sst_firmware_image(const uint8* firmware, size_t firmwareSize,
 			uint32 copiedBlockSize = blockSize;
 			bool zeroFill = false;
 			uint32 zeroFillWriteSize = copiedBlockSize;
-			if (!dryRun) {
+			if (!dryRun && !linuxLoad) {
 				uint32 windowOffset;
 				size_t windowSourceOffset;
 
@@ -3260,6 +3531,8 @@ copy_sst_firmware_image(const uint8* firmware, size_t firmwareSize,
 					&zeroFillWriteSize);
 				if (status != B_OK)
 					return status;
+			} else if (!dryRun && linuxLoad) {
+				copiedBlockSize &= ~TERRA_SST_MMIO_WORD_MASK;
 			}
 
 			if (!dryRun) {
@@ -3317,6 +3590,9 @@ copy_sst_firmware_image(const uint8* firmware, size_t firmwareSize,
 		status = start_sst_dsp_after_firmware_copy();
 		if (status != B_OK)
 			return status;
+
+		if (sLastIpcAckStatus == B_OK)
+			sSstRuntimeState = TERRA_SST_STATE_FIRMWARE_RUNNING;
 	}
 
 	if ((copyFlags & TERRA_SST_COPY_FLAG_IPC_VERSION) != 0)
@@ -3341,6 +3617,10 @@ copy_sst_firmware_image(const uint8* firmware, size_t firmwareSize,
 	sLastFirmwareDramEnd = dramEnd;
 	sLastFirmwareDdrEnd = ddrEnd;
 	sLastFirmwareCopyStatus = B_OK;
+	if (!dryRun && (copyFlags & TERRA_SST_COPY_FLAG_START_AFTER) == 0
+			&& (copyFlags & TERRA_SST_COPY_FLAG_ALL) != 0) {
+		sSstRuntimeState = TERRA_SST_STATE_FIRMWARE_COPIED;
+	}
 
 	dprintf(DRIVER_NAME ": copied SST firmware blocks: iram=%" B_PRIu64
 		" dram=%" B_PRIu64 " ddr=%" B_PRIu64 "\n",
@@ -3635,6 +3915,9 @@ legacy_read(void* cookie, off_t position, void* buffer, size_t* _numBytes)
 		"cpu_dai: ssp2-port\n"
 		"backend_format: 48000 Hz stereo S24_LE, 4 slots, 24 bits\n"
 		"required_firmware: intel/fw_sst_22a8.bin\n"
+		"sst_runtime_state: %" B_PRIu32 "\n"
+		"firmware_cache_status: 0x%08" B_PRIx32 "\n"
+		"firmware_cache_size: %" B_PRIu64 "\n"
 		"firmware_copy_status: 0x%08" B_PRIx32 "\n"
 		"firmware_copy_flags: 0x%08" B_PRIx32 "\n"
 		"firmware_copy_selected_block: %" B_PRIu32 "\n"
@@ -3726,6 +4009,9 @@ legacy_read(void* cookie, off_t position, void* buffer, size_t* _numBytes)
 		TERRASOUND_TERRA_LPE_CODEC_CLOCK_NUM,
 		TERRASOUND_TERRA_I2C_CONTROLLER, TERRASOUND_CODEC_ADDR,
 		TERRASOUND_TERRA_JACK_DETECT_GPIO_INDEX,
+		sSstRuntimeState,
+		status_to_report_word(sLastFirmwareCacheStatus),
+		static_cast<uint64>(sCachedFirmwareSize),
 		status_to_report_word(sLastFirmwareCopyStatus),
 		sLastFirmwareCopyFlags,
 		sLastFirmwareSelectedBlock,
@@ -3869,6 +4155,27 @@ legacy_write(void* cookie, off_t position, const void* buffer,
 
 	copyFlags = request.flags;
 	firmwareSize = request.firmwareSize;
+	if (copyFlags == TERRA_SST_COPY_FLAG_CONFIGURE_SSP) {
+		if (firmwareSize != 0 || *_numBytes != sizeof(terra_sst_copy_request)
+				|| request.selectedBlock != 0xffffffff
+				|| request.byteLimit != 0xffffffff
+				|| request.byteOffset != 0) {
+			sLastFirmwareCopyStatus = B_BAD_VALUE;
+			*_numBytes = 0;
+			return B_BAD_VALUE;
+		}
+
+		status = copy_sst_firmware_image(NULL, 0, copyFlags,
+			request.selectedBlock, request.byteLimit, request.byteOffset);
+		if (status != B_OK) {
+			sLastFirmwareCopyStatus = status;
+			*_numBytes = 0;
+			return status;
+		}
+
+		return B_OK;
+	}
+
 	if (firmwareSize != *_numBytes - sizeof(terra_sst_copy_request))
 		return B_BAD_VALUE;
 
@@ -3895,6 +4202,21 @@ legacy_write(void* cookie, off_t position, const void* buffer,
 		*_numBytes = 0;
 		return status;
 	}
+
+	/*
+	    Keep normal firmware loads on the proven path.
+
+	    Build 2026-05-18-linux-word-count-1 successfully loaded and booted the
+	    SST image by copying the caller payload once into this kernel buffer and
+	    then feeding that buffer directly to the SST loader. The later persistent
+	    cache experiment added a second large allocation/copy before every load
+	    and regressed into the firmware-copy KDL path again.
+
+	    Leave the cache fields visible in the report for now, but do not make
+	    normal firmware writes depend on a second retained image.
+	*/
+	free_cached_firmware();
+	sLastFirmwareCacheStatus = B_NOT_ALLOWED;
 
 	status = copy_sst_firmware_image(kernelFirmware, firmwareSize, copyFlags,
 		request.selectedBlock, request.byteLimit, request.byteOffset);
@@ -3951,6 +4273,8 @@ init_driver(void)
 extern "C" void
 uninit_driver(void)
 {
+	unmap_sst_firmware_memory();
+	free_cached_firmware();
 }
 
 

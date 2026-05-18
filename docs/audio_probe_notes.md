@@ -5952,3 +5952,884 @@ Semantics:
 - Zero-fill blocks remain skipped in safe-image mode.
 - DDR byte offsets remain forbidden; the copy begins at each block's firmware
   RAM offset and uses the block-stable mapping path.
+
+## 2026-05-17 - safe-image-through 1 panic
+
+Build tested:
+
+- `2026-05-17-safe-image-stop-2`.
+
+Attempted operation:
+
+```sh
+terra_sst_firmware_copy ... safe-image-through 1
+```
+
+Observed:
+
+- Read-only report before the operation confirmed the build tag.
+- The helper did not return its success line.
+- The user reported a kernel panic and rebooted the host.
+
+Interpretation:
+
+- `safe-image-through 1` should only reach block 0 custom info and block 1 DDR.
+- Block 0 is not copied by `should_copy_firmware_block()`.
+- Therefore this panic is associated with the new safe-image flag shape while
+  copying DDR block 1, before any IRAM or DRAM firmware blocks are involved.
+- Older notes show that the exact selected operation `copy-ddr 1 103792 0`
+  survived on the block-stable mapping build.
+
+Next test:
+
+```sh
+terra_sst_firmware_copy ... copy-ddr 1 103792 0
+```
+
+This deliberately returns to the older selected-block reset-and-copy path and
+avoids the `SAFE_IMAGE | ALL` flag mix.
+
+## 2026-05-17 - selected copy-ddr 1 103792 now panics
+
+Build tested:
+
+- `2026-05-17-safe-image-stop-2`.
+
+Attempted operation:
+
+```sh
+terra_sst_firmware_copy ... copy-ddr 1 103792 0
+```
+
+Observed:
+
+- Read-only report before the operation confirmed the build tag.
+- The helper did not return its success line.
+- The user reported a kernel panic and rebooted the host.
+
+Why this matters:
+
+- This is the exact older selected DDR block shape that survived under
+  `2026-05-17-block-map-1`.
+- The failure is therefore no longer explained by only the `SAFE_IMAGE | ALL`
+  flag mix.
+- The next comparison should use the smallest previously safe selected block 1
+  prefix, `copy-ddr 1 4096 0`. If that fails, the regression is in reset/map/write
+  mechanics before cumulative DDR size matters.
+
+## 2026-05-17 - selected copy-ddr 1 small prefix still survives
+
+Build tested:
+
+- `2026-05-17-safe-image-stop-2`.
+
+Operation:
+
+```sh
+terra_sst_firmware_copy ... copy-ddr 1 4096 0
+```
+
+Result:
+
+- Helper returned success.
+- Driver report:
+  - `firmware_copy_status: 0x00000000`.
+  - `firmware_copy_flags: 0x80000004`.
+  - `firmware_copy_selected_block: 1`.
+  - `firmware_copy_progress: byte_offset=0 byte_limit=4096 target=4096 copied=4096`.
+  - `firmware_copy_physical: 0x0000000020002000`.
+  - `firmware_map_status: 0x00000000`.
+  - `firmware_map: phys=0x0000000020001000 size=4096 page_offset=0`.
+  - `firmware_copy_totals: iram=0 dram=0 ddr=4096`.
+  - `firmware_copy_extents: ddr_end=0x00002000`.
+
+Interpretation:
+
+- The current driver can still perform a selected reset-first DDR block 1 write.
+- The `copy-ddr 1 103792 0` panic is therefore size/boundary dependent again,
+  not an immediate failure of reset, mapping, or the selected-copy mode.
+
+## 2026-05-17 - selected copy-ddr 1 65536 panics in current build
+
+Build tested:
+
+- `2026-05-17-safe-image-stop-2`.
+
+Operation:
+
+```sh
+terra_sst_firmware_copy ... copy-ddr 1 65536 0
+```
+
+Observed:
+
+- The helper did not return its success line.
+- The user reported a kernel panic and rebooted the host.
+
+Current boundary:
+
+- `copy-ddr 1 4096 0` survives.
+- `copy-ddr 1 65536 0` panics.
+
+Comparison with older notes:
+
+- On `2026-05-17-block-map-1`, `copy-ddr 1 65536 0` survived.
+- The current selected-copy path still has DDR-specific 32-byte chunks and a
+  1 ms sleep while the block mapping is held. The next change should remove
+  that DDR-specific paced loop and return selected DDR block copying to the
+  normal 4096-byte chunk cadence, closer to the old block-map/Linux memcpy32
+  behavior.
+
+## 2026-05-17 - DDR unpaced block-copy build prepared
+
+Build tag prepared:
+
+- `2026-05-17-ddr-unpaced-block-1`.
+
+Change:
+
+- DDR selected-copy chunks now use the normal firmware copy chunk size:
+  `TERRA_SST_COPY_CHUNK_BYTES == 4096`.
+- DDR copy pause is disabled:
+  `TERRA_SST_DDR_COPY_PAUSE_US == 0`.
+
+Reason:
+
+- The current build still survives a 4096-byte DDR block 1 prefix but panics at
+  65536 bytes.
+- The older block-map ladder survived the same 65536-byte prefix and later much
+  larger prefixes.
+- The strongest code-shape difference still visible in the current path is the
+  DDR-specific 32-byte paced loop, which keeps the block mapping active while
+  sleeping thousands of times. Linux's `__iowrite32_copy()` does not do that.
+
+## 2026-05-17 - DDR unpaced 65536 still panics
+
+Build tested:
+
+- `2026-05-17-ddr-unpaced-block-1`.
+
+Operation:
+
+```sh
+terra_sst_firmware_copy ... copy-ddr 1 65536 0
+```
+
+Observed:
+
+- Read-only report before the operation confirmed the build tag.
+- The helper did not return a success line.
+- Follow-up ping and telnet were unreachable.
+- The user confirmed a kernel panic.
+
+Interpretation:
+
+- Removing the DDR 32-byte paced loop was not sufficient.
+- Current code still differs materially from Linux's loader. Stop tweaking DDR
+  chunk sizes and compare the actual Linux load sequence against our current
+  sequence before the next target write.
+
+## 2026-05-18 - Linux-shaped load path prepared
+
+Decision:
+
+- Treat the Linux SST driver as the authoritative loader shape.
+- Stop treating selected DDR prefix experiments as the main path to audio.
+
+Linux reference behavior:
+
+- `sst_acpi.c` maps IRAM, DRAM, SHIM, mailbox, and DDR resources once during
+  ACPI probe with `devm_ioremap()`.
+- `sst_load_fw()` requires `SST_RESET`, prevents deep C-states, resets the DSP,
+  copies the parsed firmware memcpy list, writes DCCM DDR configuration, starts
+  the DSP, then waits for firmware download acknowledgement.
+- Firmware memory copies use `memcpy32_toio()` / `__iowrite32_copy()`.
+
+Local source change:
+
+- Build tag advanced to `2026-05-18-linux-shaped-load-1`.
+- Added explicit `TERRA_SST_COPY_FLAG_LINUX_LOAD`.
+- Added persistent explicit-operation mappings for SST IRAM, DRAM, and DDR:
+  - `terra_sst_iram_resource`
+  - `terra_sst_dram_resource`
+  - `terra_sst_ddr_resource`
+- `linux-copy` helper mode now requests reset plus firmware copy through those
+  persistent mappings.
+- `linux-load` helper mode requests reset plus firmware copy plus DCCM config
+  and DSP start through the same path.
+
+Haiku safety exception:
+
+- All-zero DRAM/DDR firmware blocks are still treated as zero-fill metadata and
+  skipped by the hardware write path for now.
+- This differs from Linux, but follows the crash evidence. If DSP boot requires
+  these regions to be explicitly zeroed, the next fix should be a safe zeroing
+  mechanism for the persistent mappings, not a return to blind selected DDR
+  probes.
+
+Local validation:
+
+- Strict local driver syntax build: clean.
+- Strict local helper syntax build: clean.
+
+Sources:
+
+- Linux SST ACPI resource mapping:
+  `https://codebrowser.dev/linux/linux/sound/soc/intel/atom/sst/sst_acpi.c.html`
+- Linux SST firmware load sequence:
+  `https://codebrowser.dev/linux/linux/sound/soc/intel/atom/sst/sst_loader.c.html`
+
+## 2026-05-18 - linux-copy still panics
+
+Build tested:
+
+- `2026-05-18-linux-shaped-load-1`.
+
+Operation:
+
+```sh
+terra_sst_firmware_copy ... linux-copy
+```
+
+Observed:
+
+- Read-only report before the operation confirmed the build tag.
+- The helper did not return a success line.
+- Follow-up ping and telnet were unreachable.
+
+Interpretation:
+
+- Persistent explicit-operation IRAM/DRAM/DDR mappings were not sufficient by
+  themselves.
+- The remaining structural Linux differences are now the important suspects:
+  - Terra still does not attach to and own the `808622A8` LPE ACPI device.
+  - Terra does not parse ACPI resources through Haiku's device-manager resource
+    ownership path.
+  - Terra does not prevent deep CPU C-states during the firmware-copy window.
+  - Terra does not maintain an SST state object equivalent to Linux's
+    `SST_RESET -> SST_FW_LOADING -> SST_FW_RUNNING` state machine.
+  - Terra skips all-zero BSS blocks for safety, while Linux's memcpy list writes
+    every firmware block.
+
+Linux reference details checked:
+
+- `sst_acpi.c` maps IRAM, DRAM, SHIM, mailbox, and DDR from ACPI resources with
+  `devm_ioremap()` during probe.
+- `sst_parse_module_memcpy()` adds each non-custom block to a memcpy list as
+  `ctx->{iram,dram,ddr} + block->ram_offset`.
+- `sst_do_memcpy()` copies that list with `memcpy32_toio()`.
+- `sst_load_fw()` creates a firmware-download wait block, prevents C-states
+  beyond C6, sets state to `SST_FW_LOADING`, resets, copies, writes DCCM config,
+  starts, waits for the firmware download acknowledgement, then restores CPU
+  latency QoS.
+
+## 2026-05-18 - Recenter linux-copy on proven Linux semantics
+
+The `linux-copy` failure showed that the previous build had overloaded the
+word "Linux". It changed the Haiku driver to persistently map IRAM, DRAM, and
+DDR, because Linux keeps stable `__iomem` mappings. That is only half of the
+Linux truth.
+
+The missing half is resource ownership:
+
+- Linux maps those ranges while attached to the `808622A8` LPE ACPI device.
+- The Terra Haiku driver still publishes primarily from the codec-side bring-up
+  path and uses explicit legacy writes for experiments.
+- A persistent raw mapping from this diagnostic path is therefore not the same
+  architectural state as Linux's ACPI-probed SST context.
+
+The older successful loader path is the better lodestone for the immediate
+Haiku implementation because it already matched the Linux firmware semantics
+that matter for the DSP:
+
+- reset and copy happen in the same request
+- firmware blocks are copied in firmware-table order
+- writes are explicit 32-bit MMIO stores, matching Linux's `__iowrite32_copy()`
+- DCCM receives the physical DDR resource base, `0x20000000`
+- DSP start produced firmware init IPC after those rules were in place
+
+Local source change:
+
+- Build tag advanced to `2026-05-18-linux-reference-load-1`.
+- `linux-copy`, `linux-reference-copy`, `linux-load`, and
+- In linux-load mode, Terra-specific zero-fill elision and fault-window
+  chopping are bypassed.
+- The code comments now explicitly distinguish Linux firmware semantics from
+  Linux ACPI resource ownership.
+
+Next target step, once built and installed:
+
+```sh
+/boot/home/terra_sst_firmware_copy \
+  /boot/home/config/non-packaged/data/firmware/intel/fw_sst_22a8.bin \
+  /dev/audio/terra_sound/0 \
+  linux-reference-copy
+```
+
+If that still panics, the next architectural move should not be another DDR
+chunk experiment. It should be making the driver attach to the `808622A8` LPEA
+ACPI node so Haiku's resource ownership model is closer to Linux's
+`sst_acpi.c`.
+
+## 2026-05-18 - linux-reference-copy padded-tail panic
+
+Build tested:
+
+- `2026-05-18-linux-reference-load-1`.
+
+Operation:
+
+```sh
+terra_sst_firmware_copy ... linux-reference-copy
+```
+
+Observed:
+
+- Read-only report before the operation confirmed the build tag.
+- The helper did not return a success line.
+- The user reported a kernel panic.
+- The visible KDL stack included:
+  - `read_uint32_le_padded`
+  - `copy_firmware_block`
+  - `copy_sst_firmware_image`
+  - `legacy_write`
+  - `common_user_io`
+
+Interpretation:
+
+- This panic is different from a direct target-MMIO fault. It faulted while
+  forming a source dword for the firmware copy.
+- The previous local interpretation of Linux's `memcpy32_toio()` was wrong.
+  Linux does not synthesize a padded final dword for odd-sized firmware
+  blocks.
+- Current Linux `sst_loader.c` defines `memcpy32_toio(dst, src, count)` as
+  `__iowrite32_copy(dst, src, count / 4)`. The odd tail is therefore truncated
+  to complete 32-bit words.
+
+Local source change:
+
+- Build tag advanced to `2026-05-18-linux-word-count-1`.
+- `linux-copy` / `linux-reference-copy` now copy only complete 32-bit firmware
+  words, matching Linux's `count / 4` rule.
+- Linux-reference reporting now counts only the bytes that are actually written
+  by that word-count rule. For this firmware, DDR block 1 writes `103792`
+  bytes from its `103794` byte payload.
+
+Source:
+
+- Linux SST loader:
+  `https://codebrowser.dev/linux/linux/sound/soc/intel/atom/sst/sst_loader.c.html`
+
+## 2026-05-18 - linux-reference-copy succeeds with Linux word count
+
+Build tested:
+
+- `2026-05-18-linux-word-count-1`.
+
+Operation:
+
+```sh
+/boot/home/terra_sst_firmware_copy \
+  /boot/home/config/non-packaged/data/firmware/intel/fw_sst_22a8.bin \
+  /dev/audio/terra_sound/0 \
+  linux-reference-copy
+```
+
+Result:
+
+```text
+firmware copy request accepted: 701694 firmware bytes, flags=0x80100007
+firmware_copy_status: 0x00000000
+firmware_copy_flags: 0x80100007
+firmware_copy_last_block: module=0 block=18 type=5 offset=0x00080000 size=256
+firmware_copy_progress: byte_offset=0 byte_limit=4294967295 target=256 copied=256
+firmware_copy_physical: 0x0000000020080100
+firmware_map_status: 0x00000000
+shim_reset_status: 0x00000000
+firmware_copy_totals: iram=75152 dram=159472 ddr=465328
+firmware_copy_extents: iram_end=0x0001290c dram_end=0x00026f00 ddr_end=0x00080100
+firmware_zero_fill: bytes=0 written=0 skipped=0
+```
+
+Interpretation:
+
+- The panic in `2026-05-18-linux-reference-load-1` was caused by our invented
+  padded-tail source read, not by the Linux word-copy path.
+- DDR total is now `465328`, not the firmware payload total `465330`, because
+  Linux copies complete 32-bit words only.
+- The full firmware copy is back to a known-good state, now for a better
+  reason: it matches Linux's `memcpy32_toio()` word-count semantics.
+
+Next rung:
+
+```sh
+terra_sst_firmware_copy ... linux-reference-load
+```
+
+This should perform the same corrected firmware copy, write DCCM with physical
+DDR base `0x20000000`, start the DSP, and wait for the firmware init IPC.
+
+## 2026-05-18 - linux-reference-load succeeds
+
+Build tested:
+
+- `2026-05-18-linux-word-count-1`.
+
+Operation:
+
+```sh
+terra_sst_firmware_copy ... linux-reference-load
+```
+
+Result:
+
+```text
+firmware copy request accepted: 701694 firmware bytes, flags=0xc0100007
+firmware_copy_status: 0x00000000
+firmware_copy_flags: 0xc0100007
+dccm_config_status: 0x00000000
+dccm_config: ddr_base=0x20000000 feature=0x00000001
+shim_start_status: 0x00000000
+shim_start_csr: before=0x0000790001e40006 asserted=0x0000790001e40007 started=0x0000790001e4080a
+shim_start_imrx: before=0x0000000000000000 configured=0x00000000ffff003a
+shim_start_ipc: ipcx=0x0000000000000000 ipcd=0xa000030100000026 isrx=0x0000000000000002 isrd=0x0000000000000000 polls=1
+mbox_recv_status: 0x00000000
+mbox_recv_words: 00000000 00000001 010b0202 2079614d 32203033 00363130 00000000 323a3631
+ipc_ack_status: 0x00000000
+ipc_ack: isrx=0x0000000000000002 ipcd=0x6000030100000000 imrx=0x00000000ffff003a
+ipc_post_ack: isrx=0x0000000000000000 ipcd=0x2000030100000000
+firmware_copy_totals: iram=75152 dram=159472 ddr=465328
+```
+
+Interpretation:
+
+- The corrected Linux word-count loader is now proven through firmware boot.
+- The firmware init mailbox payload matches the earlier successful bring-up.
+- The next step should keep the `TERRA_SST_COPY_FLAG_LINUX_LOAD` path and add
+  one operation at a time on top of it. Do not use the older broad
+  `all+start+...` modes for new testing, because they do not select the
+  corrected Linux copy semantics.
+
+Next source change:
+
+- Add `linux-reference-ssp`, meaning corrected Linux firmware load plus only
+  `SBA_HW_SET_SSP`.
+
+## 2026-05-18 - linux-reference-ssp first gate refused safely
+
+Build tested:
+
+- `2026-05-18-linux-ssp-1`.
+
+Operation:
+
+```sh
+terra_sst_firmware_copy ... linux-reference-ssp
+```
+
+Result:
+
+```text
+firmware write failed: Invalid Argument
+firmware_copy_status: 0x80000005
+firmware_copy_flags: 0x00000000
+```
+
+Interpretation:
+
+- The target did not panic.
+- The request was rejected before `copy_sst_firmware_image()` recorded the
+  flags, so this was a driver validation gate, not a firmware, SHIM, or SSP
+  hardware failure.
+- One stale `CONFIGURE_SSP` rejection remained in the `linuxLoad` validator.
+
+Local source change:
+
+- Build tag advanced to `2026-05-18-linux-ssp-2`.
+- Removed the stale `CONFIGURE_SSP` rejection from the `linuxLoad` gate.
+
+## 2026-05-18 - linux-reference-ssp loses host
+
+Build tested:
+
+- `2026-05-18-linux-ssp-2`.
+
+Operation:
+
+```sh
+terra_sst_firmware_copy ... linux-reference-ssp
+```
+
+Observed:
+
+- Read-only report before the operation confirmed the build tag.
+- The helper did not return a success line.
+- The follow-up report command produced no output.
+- Ping and telnet were unreachable afterward.
+
+Current boundary:
+
+- `linux-reference-copy` succeeds.
+- `linux-reference-load` succeeds and acknowledges firmware init IPC.
+- `linux-reference-ssp` is the first failing rung after the corrected loader.
+
+Interpretation:
+
+- The corrected Linux firmware loader is no longer the immediate problem.
+- The failure boundary has moved to `SBA_HW_SET_SSP` or the command transport
+  state immediately before that IPC.
+- Next work should compare our `SBA_HW_SET_SSP` payload against Linux's exact
+  `sst_fill_ssp_config()` structure and command wrapper before retesting.
+
+## 2026-05-18 - linux-reference-ssp parser-side KDL printout
+
+The user provided the KDL screen after the `linux-reference-ssp` failure.
+The visible stack was:
+
+```text
+read_firmware_uint32_le
+build_sst_firmware_copy_plan
+copy_sst_firmware_image
+legacy_write
+common_user_io
+```
+
+The fault address was a low address around `0x13`. That changes the immediate
+interpretation:
+
+- The KDL did not happen in the SSP IPC send function.
+- The KDL did not happen in an SST target MMIO write.
+- The KDL happened while the driver was parsing scalar fields out of the
+  kernel-owned firmware image.
+
+Local source change:
+
+- Build tag advanced to `2026-05-18-parser-guard-1`.
+- `read_uint32_le_padded()` now refuses NULL or low source pointers before
+  touching bytes.
+- `read_firmware_uint32_le()` now checks that the firmware base and computed
+  source address are plausible kernel addresses before dereferencing.
+- The firmware MMIO copy loop now rejects a low source pointer before building
+  a source dword.
+
+Next target test should not assume SSP is the failing hardware operation. First
+confirm that the same `linux-reference-ssp` command now returns a normal
+`B_BAD_ADDRESS` or reaches a later, better-isolated failure point.
+
+## 2026-05-18 - parser guard did not isolate combined SSP request
+
+Build tested:
+
+- `2026-05-18-parser-guard-1`.
+
+Operation:
+
+```sh
+terra_sst_firmware_copy ... linux-reference-ssp
+```
+
+Observed:
+
+- Read-only report before the operation confirmed the build tag.
+- The helper did not return a success line.
+- Follow-up report produced no output.
+- Ping and telnet were unreachable afterward.
+- The user provided another KDL screen. The visible driver frame was now
+  `copy_firmware_block`, not `build_sst_firmware_copy_plan`.
+
+Interpretation:
+
+- The combined `linux-reference-ssp` request is no longer a good diagnostic
+  shape. It recopies firmware and then posts SSP, so a copy-path panic hides
+  whether `SBA_HW_SET_SSP` is itself safe.
+- Since `linux-reference-load` already succeeds in isolation, the next step
+  should split the ladder:
+  1. Run `linux-reference-load`.
+  2. Run a new `ssp-only` operation that posts only `SBA_HW_SET_SSP` against
+     the already-running firmware.
+
+Local source change:
+
+- Build tag advanced to `2026-05-18-ssp-only-1`.
+- Added helper modes `ssp-only`, `post-ssp`, and `configure-ssp-only`.
+- Added a driver path for `TERRA_SST_COPY_FLAG_CONFIGURE_SSP` alone. It refuses
+  unless the current boot already has `sLastShimStartStatus == B_OK` and
+  `sLastIpcAckStatus == B_OK`, then posts only `SBA_HW_SET_SSP` without parsing
+  or copying firmware.
+
+## 2026-05-18 - split SSP test still copied firmware first
+
+Build tested:
+
+- `2026-05-18-ssp-only-1`.
+
+Intended ladder:
+
+```sh
+terra_sst_firmware_copy ... linux-reference-load
+terra_sst_firmware_copy ... ssp-only
+```
+
+Observed:
+
+- The read-only report confirmed the build tag.
+- The `linux-reference-load` command did not return a success line.
+- The next command was attempted by the script, but the telnet connection was
+  reset.
+- The user provided a KDL screen showing a firmware-copy-path panic again,
+  not an isolated SSP-only IPC result.
+
+New interpretation:
+
+- The helper still sent a full firmware image for `ssp-only`, because its
+  command-line shape always loaded the firmware file and wrote a request with
+  a 700 KB payload.
+- Even if the driver can ignore that payload, carrying it through the legacy
+  write path keeps exercising the user-to-kernel transfer and firmware-copy
+  setup machinery we are trying to avoid.
+- Post-boot operations need a true header-only request.
+
+Local source change:
+
+- Build tag advanced to `2026-05-18-header-op-1`.
+- `legacy_write()` now accepts `TERRA_SST_COPY_FLAG_CONFIGURE_SSP` as a
+  header-only request with `firmwareSize == 0` and no payload.
+- `copy_sst_firmware_image()` handles that header-only SSP operation before
+  any firmware pointer validation, parsing, allocation, or copy.
+- The helper now treats `ssp-only`, `post-ssp`, and `configure-ssp-only` as
+  header-only operations and does not read or send the firmware file for them.
+
+## 2026-05-18 - Linux context pivot: cached firmware and runtime state
+
+The Linux comparison showed that the working path is not just a sequence of
+register writes. The Linux SST driver lives inside a broader context:
+
+- `808622A8` owns the LPE resources through the SST ACPI driver.
+- Firmware is requested once and cached in kernel memory.
+- The parsed firmware memcpy list belongs to the SST context.
+- Firmware load runs under an SST state machine with locks and IPC wait blocks.
+- Post-boot controls do not resend the firmware image.
+- ASoC routes, DAPM events, and byte-stream wrappers surround the SSP command.
+
+Local source change:
+
+- Build tag advanced to `2026-05-18-cached-fw-1`.
+- Added an explicit runtime state:
+  - `EMPTY`
+  - `FIRMWARE_CACHED`
+  - `RESET`
+  - `FIRMWARE_COPIED`
+  - `FIRMWARE_RUNNING`
+  - `SSP_CONFIGURED`
+- Added persistent kernel firmware cache:
+  - `sCachedFirmware`
+  - `sCachedFirmwareSize`
+  - `sLastFirmwareCacheStatus`
+- `legacy_write()` now promotes a validated firmware payload into the persistent
+  cache before running the SST loader.
+- The SST loader now reads from the cached firmware image, not from the
+  transient syscall buffer.
+- The diagnostic report now prints the runtime state and cache status.
+
+Reason:
+
+- This moves the Haiku code closer to Linux's actual ownership model.
+- It also reduces how often post-boot experiments re-enter the large firmware
+  parser/copy path.
+
+## 2026-05-18 - cached-fw-1 regressed firmware load
+
+Build tested:
+
+- `2026-05-18-cached-fw-1`.
+
+Operation:
+
+```sh
+terra_sst_firmware_copy ... linux-reference-load
+```
+
+Observed:
+
+- Read-only report confirmed:
+  - `driver_build_tag: 2026-05-18-cached-fw-1`
+  - `sst_runtime_state: 0`
+  - `firmware_cache_status: 0x8000000d`
+  - `firmware_cache_size: 0`
+- `linux-reference-load` did not return a success line.
+- Follow-up report produced no output.
+- Ping and telnet were unreachable.
+- The KDL screen again showed the firmware-copy path:
+  - `copy_firmware_block`
+  - `copy_sst_firmware_image`
+  - `legacy_write`
+
+Interpretation:
+
+- This is not SSP evidence. The crash occurred during the firmware load rung,
+  before any header-only `ssp-only` operation could run.
+- The first cache refactor changed the source pointer used by the proven
+  firmware loader, and that regressed a previously working path.
+
+Local source change:
+
+- Build tag advanced to `2026-05-18-header-op-2`.
+- Keep the persistent cache/reporting fields, but return the firmware loader to
+  the previously proven per-request kernel buffer as its source image.
+- Keep the header-only `ssp-only` path so later post-boot operations still avoid
+  sending a 700 KB payload.
+
+### 2026-05-18 latest KDL review after cached firmware experiment
+
+The latest photo still shows the panic in the firmware-copy path, not in the
+isolated SSP path.  The visible frames match the recurring pattern:
+
+    copy_firmware_block()
+    copy_sst_firmware_image()
+    legacy_write()
+    common_user_io()
+    x86_64_syscall_entry()
+
+Interpretation: the cached-firmware loader experiment changed the conditions
+around the previously proven Linux word-count copy path.  This is not evidence
+that SSP IPC is crashing yet, because the host has continued to fault while
+handling a firmware payload write.
+
+Local correction prepared under build tag 2026-05-18-header-op-2:
+
+    * keep the firmware cache only as diagnostics / future scaffolding
+    * use the per-request kernel copy buffer again for the actual loader
+    * keep the header-only CONFIGURE_SSP request path so SSP can be tested
+      after a successful firmware load without resending firmware bytes
+    * keep strict low-pointer and extent guards around firmware parsing
+
+Strict local MSYS2 warning builds passed for both TerraSound.cpp and
+terra_sst_firmware_copy.cpp after this correction.
+
+### 2026-05-18 header-op-2 install attempt
+
+Local strict builds passed for the driver and helper.  The changed files were
+uploaded to `/boot/home/terra_sound_build`, and `build_install.sh` returned
+without visible telnet-side errors.  A reboot was requested with:
+
+    shutdown -r -q -d 0
+
+Telnet did not return within the three minute wait window after the reboot.
+No firmware operation was run after this install from this window.  The next
+step is therefore only to confirm whether the host is at KDL, powered off, or
+booted without WiFi/telnet before continuing the ladder.
+
+### 2026-05-18 header-op-2 target result
+
+The target was reachable after the USB-stick issue was cleared.  The read-only
+report confirmed the intended installed build:
+
+    driver_build_tag: 2026-05-18-header-op-2
+    sst_runtime_state: 0
+    firmware_cache_status: 0x8000000d
+    firmware_cache_size: 0
+    firmware_copy_status: 0x8000000d
+
+The next rung was exactly one firmware operation:
+
+    terra_sst_firmware_copy ... linux-reference-load
+
+Telnet was forcibly closed immediately after that command.  No SSP-only
+operation was attempted.  This means `header-op-2` did not restore the
+previously proven `linux-word-count-1` load behavior.
+
+Working conclusion: the safe next patch should remove all non-essential
+firmware-cache/scaffolding work from the actual write path, leaving only the
+known-good Linux word-count loader plus the smallest possible command/header
+extension needed for later post-load operations.
+
+### 2026-05-18 header-op-2 repeat KDL
+
+Another target KDL was reported while `header-op-2` was still the installed
+build.  The photo again shows the same class of stack:
+
+    read/advance firmware helper
+    copy_firmware_block()
+    copy_sst_firmware_image()
+    legacy_write()
+    common_user_io()
+
+No newer local `no-cache-load-1` changes had been built or installed on the
+target yet.  Treat this as additional evidence that the persistent cache
+experiment/scaffolding still left normal `linux-reference-load` on a regressed
+firmware-copy path.
+
+### 2026-05-18 no-padded-copy-1 planned correction
+
+The latest user-read KDL identified `read_uint32_le_padded()` as the faulting
+firmware-copy helper.  Source review confirmed that the Linux-load path had
+correctly truncated block sizes to complete dwords, but the inner MMIO write
+loop still called the padded helper for every word.
+
+Local correction under build tag 2026-05-18-no-padded-copy-1:
+
+    * normal firmware writes still use the per-request kernel firmware buffer
+    * the persistent cache remains disabled for normal loads
+    * firmware MMIO writes now require `payloadBytes == 4`
+    * the copy loop assembles the little-endian dword directly from the
+      already validated kernel buffer
+    * `read_uint32_le_padded()` is no longer used by `copy_firmware_block()`
+
+This matches the Linux `memcpy32_toio(..., count / 4)` behavior more closely:
+short firmware tails are not written and are not padded into a synthetic final
+MMIO dword.
+
+### 2026-05-18 no-padded-copy-1 target result
+
+Installed build tag:
+
+    2026-05-18-no-padded-copy-1
+
+Read-only report and dry-run both succeeded.  The dry-run again validated the
+firmware parser and request-copy path without touching SST memory:
+
+    firmware_copy_status: 0x00000000
+    firmware_plan_status: 0x00000000
+    firmware_plan: modules=1 blocks=19 selected=19 copy=0
+    firmware_plan_totals: iram=75152 dram=159472 ddr=465330
+
+Then `linux-reference-copy` was run.  The telnet connection was forcibly closed
+before the prompt returned.
+
+Interpretation: removing `read_uint32_le_padded()` from `copy_firmware_block()`
+prevents that helper from being the firmware-copy fault site, but the broad
+copy-only rung is still unsafe.  The next useful reduction is selected-block or
+selected-range Linux-copy testing, not DSP start, SSP, codec routing, or audio
+stream work.
+
+### 2026-05-18 no-padded-copy-1 repeat copy-only KDL
+
+A further kernel panic was reported after the `linux-reference-copy` attempt on
+build 2026-05-18-no-padded-copy-1.  No DSP start, SSP configure, codec route,
+or stream operation was attempted in this rung.
+
+Current reduction:
+
+    * read-only report succeeds
+    * dry-run firmware parser succeeds
+    * broad copy-only Linux firmware write still panics/resets the host
+
+Next direction: broad all-block firmware copy must be treated as unsafe again.
+The loader needs a selected-block/range ladder so each MMIO range is proven
+before re-enabling a full reference copy.
+
+### 2026-05-18 selected-linux-copy-1 planned safety gate
+
+The helper already supports selected-block and selected-range arguments:
+
+    terra_sst_firmware_copy <fw> <dev> linux-reference-copy <block> [limit] [offset]
+
+Local safety patch under build tag 2026-05-18-selected-linux-copy-1:
+
+    * broad all-block hardware writes are refused again, including Linux-load
+      writes
+    * dry-run and map-only broad operations remain allowed
+    * selected-block Linux-copy operations remain allowed for a hardware ladder
+
+Purpose: prevent accidental re-entry into the known broad-copy KDL path while
+we identify which block/range is actually unsafe.
