@@ -73,19 +73,4 @@ Haiku already has an HDA driver, but the internal Chromebook speakers and
 headset path are probably not a plain desktop HDA codec path. The first real
 driver milestone is therefore a probe driver that confirms the controller,
 ACPI IDs, and codec/routing evidence before attempting playback.
-
-## Target Access
-
-The Haiku machine is reachable at:
-
-```text
-host: 192.168.250.3
-user: user
-password: reddie
-services: telnet, ftp
-```
-
-On this Windows host, `plink` is available and should be used for telnet
-automation.
-
 /* end of README.md */
