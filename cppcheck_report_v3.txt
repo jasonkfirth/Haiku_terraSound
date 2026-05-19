@@ -1,0 +1,88 @@
+haiku_overlay/src/add-ons/kernel/drivers/audio/terra_sound/TerraSound.cpp:28:0: information: Include file: <ACPI.h> not found. Please note: Cppcheck does not need standard library headers to get proper results. [missingIncludeSystem]
+#include <ACPI.h>
+^
+haiku_overlay/src/add-ons/kernel/drivers/audio/terra_sound/TerraSound.cpp:29:0: information: Include file: <KernelExport.h> not found. Please note: Cppcheck does not need standard library headers to get proper results. [missingIncludeSystem]
+#include <KernelExport.h>
+^
+haiku_overlay/src/add-ons/kernel/drivers/audio/terra_sound/TerraSound.cpp:30:0: information: Include file: <device_manager.h> not found. Please note: Cppcheck does not need standard library headers to get proper results. [missingIncludeSystem]
+#include <device_manager.h>
+^
+haiku_overlay/src/add-ons/kernel/drivers/audio/terra_sound/TerraSound.cpp:31:0: information: Include file: <i2c.h> not found. Please note: Cppcheck does not need standard library headers to get proper results. [missingIncludeSystem]
+#include <i2c.h>
+^
+haiku_overlay/src/add-ons/kernel/drivers/audio/terra_sound/TerraSound.cpp:33:0: information: Include file: <stdio.h> not found. Please note: Cppcheck does not need standard library headers to get proper results. [missingIncludeSystem]
+#include <stdio.h>
+^
+haiku_overlay/src/add-ons/kernel/drivers/audio/terra_sound/TerraSound.cpp:34:0: information: Include file: <stdlib.h> not found. Please note: Cppcheck does not need standard library headers to get proper results. [missingIncludeSystem]
+#include <stdlib.h>
+^
+haiku_overlay/src/add-ons/kernel/drivers/audio/terra_sound/TerraSound.cpp:35:0: information: Include file: <string.h> not found. Please note: Cppcheck does not need standard library headers to get proper results. [missingIncludeSystem]
+#include <string.h>
+^
+haiku_overlay/src/add-ons/kernel/drivers/audio/terra_sound/TerraSound.cpp:2310:4: style: C-style pointer casting [cstyleCast]
+   (void**)&receiveMailbox);
+   ^
+tools/haiku/terra_sst_firmware_copy.cpp:28:0: information: Include file: <errno.h> not found. Please note: Cppcheck does not need standard library headers to get proper results. [missingIncludeSystem]
+#include <errno.h>
+^
+tools/haiku/terra_sst_firmware_copy.cpp:29:0: information: Include file: <fcntl.h> not found. Please note: Cppcheck does not need standard library headers to get proper results. [missingIncludeSystem]
+#include <fcntl.h>
+^
+tools/haiku/terra_sst_firmware_copy.cpp:30:0: information: Include file: <limits.h> not found. Please note: Cppcheck does not need standard library headers to get proper results. [missingIncludeSystem]
+#include <limits.h>
+^
+tools/haiku/terra_sst_firmware_copy.cpp:31:0: information: Include file: <stdint.h> not found. Please note: Cppcheck does not need standard library headers to get proper results. [missingIncludeSystem]
+#include <stdint.h>
+^
+tools/haiku/terra_sst_firmware_copy.cpp:32:0: information: Include file: <stdio.h> not found. Please note: Cppcheck does not need standard library headers to get proper results. [missingIncludeSystem]
+#include <stdio.h>
+^
+tools/haiku/terra_sst_firmware_copy.cpp:33:0: information: Include file: <stdlib.h> not found. Please note: Cppcheck does not need standard library headers to get proper results. [missingIncludeSystem]
+#include <stdlib.h>
+^
+tools/haiku/terra_sst_firmware_copy.cpp:34:0: information: Include file: <string.h> not found. Please note: Cppcheck does not need standard library headers to get proper results. [missingIncludeSystem]
+#include <string.h>
+^
+tools/haiku/terra_sst_firmware_copy.cpp:35:0: information: Include file: <unistd.h> not found. Please note: Cppcheck does not need standard library headers to get proper results. [missingIncludeSystem]
+#include <unistd.h>
+^
+tools/haiku/terra_rt5650_setup.cpp:28:0: information: Include file: <errno.h> not found. Please note: Cppcheck does not need standard library headers to get proper results. [missingIncludeSystem]
+#include <errno.h>
+^
+tools/haiku/terra_rt5650_setup.cpp:29:0: information: Include file: <fcntl.h> not found. Please note: Cppcheck does not need standard library headers to get proper results. [missingIncludeSystem]
+#include <fcntl.h>
+^
+tools/haiku/terra_rt5650_setup.cpp:30:0: information: Include file: <stdint.h> not found. Please note: Cppcheck does not need standard library headers to get proper results. [missingIncludeSystem]
+#include <stdint.h>
+^
+tools/haiku/terra_rt5650_setup.cpp:31:0: information: Include file: <stdio.h> not found. Please note: Cppcheck does not need standard library headers to get proper results. [missingIncludeSystem]
+#include <stdio.h>
+^
+tools/haiku/terra_rt5650_setup.cpp:32:0: information: Include file: <stdlib.h> not found. Please note: Cppcheck does not need standard library headers to get proper results. [missingIncludeSystem]
+#include <stdlib.h>
+^
+tools/haiku/terra_rt5650_setup.cpp:33:0: information: Include file: <string.h> not found. Please note: Cppcheck does not need standard library headers to get proper results. [missingIncludeSystem]
+#include <string.h>
+^
+tools/haiku/terra_rt5650_setup.cpp:34:0: information: Include file: <sys/ioctl.h> not found. Please note: Cppcheck does not need standard library headers to get proper results. [missingIncludeSystem]
+#include <sys/ioctl.h>
+^
+tools/haiku/terra_rt5650_setup.cpp:35:0: information: Include file: <unistd.h> not found. Please note: Cppcheck does not need standard library headers to get proper results. [missingIncludeSystem]
+#include <unistd.h>
+^
+haiku_overlay/src/add-ons/kernel/drivers/audio/terra_sound/TerraSound.cpp:235:1: error: The one definition rule is violated, different classes/structs have the same name 'terra_sst_copy_request' [ctuOneDefinitionRuleViolation]
+struct terra_sst_copy_request {
+^
+tools/haiku/terra_sst_firmware_copy.cpp:71:1: note: The one definition rule is violated, different classes/structs have the same name 'terra_sst_copy_request'
+struct terra_sst_copy_request {
+^
+haiku_overlay/src/add-ons/kernel/drivers/audio/terra_sound/TerraSound.cpp:235:1: note: The one definition rule is violated, different classes/structs have the same name 'terra_sst_copy_request'
+struct terra_sst_copy_request {
+^
+haiku_overlay/src/add-ons/kernel/drivers/audio/terra_sound/TerraSound.cpp:1073:0: style: The function 'ensure_sst_firmware_memory_mapped' is never used. [unusedFunction]
+ensure_sst_firmware_memory_mapped(void)
+^
+haiku_overlay/src/add-ons/kernel/drivers/audio/terra_sound/TerraSound.cpp:3676:0: style: The function 'append_lpe_mmio_snapshot' is never used. [unusedFunction]
+append_lpe_mmio_snapshot(char* buffer, size_t bufferSize)
+^
+nofile:0:0: information: Active checkers: 172/592 (use --checkers-report=<filename> to see details) [checkersReport]

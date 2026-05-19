@@ -43,6 +43,14 @@
 #define TERRA_MAYBE_UNUSED
 #endif
 
+/*
+    Haiku kernel memory barrier. Using a compiler barrier to ensure MMIO
+    writes are not reordered by the compiler.
+*/
+#ifndef MemoryBarrier
+#define MemoryBarrier() __asm__ __volatile__ ("" : : : "memory")
+#endif
+
 
 /* ------------------------------------------------------------------------- */
 /* Driver identity                                                           */
@@ -99,7 +107,8 @@
 #define TERRASOUND_REGISTER_SNAPSHOT_WORDS 16
 
 #define TERRASOUND_EXPECTED_FW_SIZE 701694
-#define TERRA_SOUND_BUILD_TAG "2026-05-18-selected-linux-copy-1"
+#define TERRA_SOUND_BUILD_TAG "2026-05-19-transport-stabilization-1"
+#define TERRA_KERNEL_BASE 0xffffffff80000000ULL
 #define TERRA_SST_MMIO_WORD_BYTES 4U
 #define TERRA_SST_MMIO_WORD_MASK (TERRA_SST_MMIO_WORD_BYTES - 1U)
 #define TERRA_SST_COPY_CHUNK_BYTES 4096U
@@ -607,11 +616,17 @@ map_volatile_physical_memory(const char* name, phys_addr_t physicalAddress,
 		return B_BAD_VALUE;
 
 	area = map_physical_memory(name, physicalAddress, size,
-		B_ANY_KERNEL_BLOCK_ADDRESS | B_UNCACHED_MEMORY, protection, &address);
-	if (area >= B_OK)
+		B_ANY_KERNEL_ADDRESS, protection, &address);
+	if (area >= B_OK) {
+		if (reinterpret_cast<addr_t>(address) < TERRA_KERNEL_BASE) {
+			delete_area(area);
+			*_address = NULL;
+			return B_BAD_ADDRESS;
+		}
 		*_address = static_cast<volatile uint8*>(address);
-	else
+	} else {
 		*_address = NULL;
+	}
 
 	return area;
 }
@@ -628,11 +643,17 @@ map_volatile_physical_memory(const char* name, phys_addr_t physicalAddress,
 		return B_BAD_VALUE;
 
 	area = map_physical_memory(name, physicalAddress, size,
-		B_ANY_KERNEL_BLOCK_ADDRESS | B_UNCACHED_MEMORY, protection, &address);
-	if (area >= B_OK)
+		B_ANY_KERNEL_ADDRESS, protection, &address);
+	if (area >= B_OK) {
+		if (reinterpret_cast<addr_t>(address) < TERRA_KERNEL_BASE) {
+			delete_area(area);
+			*_address = NULL;
+			return B_BAD_ADDRESS;
+		}
 		*_address = static_cast<volatile uint32*>(address);
-	else
+	} else {
 		*_address = NULL;
+	}
 
 	return area;
 }
@@ -710,6 +731,9 @@ write_mailbox_payload(volatile uint32* mailbox, uint32 byteOffset,
 		mailbox[mailboxIndex + i] =
 			read_uint32_le_padded(bytes + payloadOffset, remaining);
 	}
+
+	/* Ensure the mailbox writes are visible to the DSP before doorbell. */
+	MemoryBarrier();
 }
 
 
@@ -1380,7 +1404,7 @@ validate_firmware_mapping(volatile uint8* mappedBase, size_t mappedSize,
 
 	virtualAddress = reinterpret_cast<addr_t>(
 		const_cast<uint8*>(mappedBase));
-	if (virtualAddress < B_PAGE_SIZE)
+	if (virtualAddress < TERRA_KERNEL_BASE)
 		return B_BAD_ADDRESS;
 
 	if (mappedSize - pageOffset < sizeof(uint32))
@@ -2017,6 +2041,9 @@ copy_firmware_block(const uint8* firmware, size_t firmwareSize,
 
 	if (!persistentMapping)
 		delete_area(area);
+
+	/* Ensure firmware writes are completed before potential DSP start. */
+	MemoryBarrier();
 	return B_OK;
 }
 
@@ -2178,12 +2205,18 @@ ack_sst_dsp_to_host_ipc(volatile uint8* shim, uint64 ipcValue,
 	value = *ackIsrx | TERRA_SST_ISRX_BUSY_INTERRUPT;
 	*sst_mmio64(shim, TERRA_SST_SHIM_ISRX) = value;
 
+	/* Ensure ISRX write is visible before updating IPCD. */
+	MemoryBarrier();
+
 	*ackIpcd = ipcValue;
 	*ackIpcd &= ~TERRA_SST_IPC_BUSY;
 	*ackIpcd |= TERRA_SST_IPC_DONE;
 	*ackIpcd &= 0xffffffff00000000ULL;
 	*ackIpcd |= TERRA_SST_IPC_ACK_SUCCESS;
 	*sst_mmio64(shim, TERRA_SST_SHIM_IPCD) = *ackIpcd;
+
+	/* Ensure IPCD write is visible before potential interrupt mask change. */
+	MemoryBarrier();
 
 	*ackImrx = imrxValue | TERRA_SST_ISRX_BUSY_INTERRUPT;
 	*sst_mmio64(shim, TERRA_SST_SHIM_IMRX) = *ackImrx;
@@ -2263,17 +2296,20 @@ start_sst_dsp_after_firmware_copy(void)
 
 	if (sLastShimIpcd != 0) {
 		area_id mailboxArea;
-		volatile uint32* receiveMailbox;
+		volatile const uint32* receiveMailbox;
 
 		/*
 		    Linux's mbox_recv_off is relative to the mailbox block, not the
 		    SHIM block. Map that receive page separately so the diagnostic
 		    payload read stays inside the intended MMIO area.
 		*/
-		mailboxArea = map_volatile_physical_memory("terra_sst_mbox_recv",
+		void* mailboxAddress = NULL;
+		mailboxArea = map_physical_memory("terra_sst_mbox_recv",
 			TERRA_SST_LPE_HOST_BASE + TERRA_SST_MBOX_OFFSET
 				+ TERRA_SST_MBOX_RECV_OFFSET,
-			B_PAGE_SIZE, B_KERNEL_READ_AREA, &receiveMailbox);
+			B_PAGE_SIZE, B_ANY_KERNEL_ADDRESS, B_KERNEL_READ_AREA,
+			&mailboxAddress);
+		receiveMailbox = static_cast<volatile const uint32*>(mailboxAddress);
 		if (mailboxArea < B_OK) {
 			sLastMboxReceiveStatus = mailboxArea;
 		} else {
@@ -2395,7 +2431,7 @@ post_sst_get_fw_version_ipc(void)
 	}
 
 	if ((sLastHostIpcIpcd & TERRA_SST_IPC_LARGE) != 0) {
-		volatile uint32* receiveMailbox;
+		volatile const uint32* receiveMailbox;
 
 		receiveMailbox = mailbox
 			+ (TERRA_SST_MBOX_RECV_OFFSET / sizeof(uint32));
@@ -2559,7 +2595,7 @@ post_sst_configure_ssp_ipc(void)
 	}
 
 	if ((sLastHostIpcIpcd & TERRA_SST_IPC_LARGE) != 0) {
-		volatile uint32* receiveMailbox;
+		volatile const uint32* receiveMailbox;
 
 		receiveMailbox = mailbox
 			+ (TERRA_SST_MBOX_RECV_OFFSET / sizeof(uint32));
@@ -2694,7 +2730,7 @@ post_sst_swm_route_ipc(uint32 taskId, uint16 outputLocationId,
 	}
 
 	if ((sLastHostIpcIpcd & TERRA_SST_IPC_LARGE) != 0) {
-		volatile uint32* receiveMailbox;
+		volatile const uint32* receiveMailbox;
 
 		receiveMailbox = mailbox
 			+ (TERRA_SST_MBOX_RECV_OFFSET / sizeof(uint32));
@@ -2999,7 +3035,7 @@ post_sst_alloc_stream_ipc(void)
 	}
 
 	if ((sLastHostIpcIpcd & TERRA_SST_IPC_LARGE) != 0) {
-		volatile uint32* receiveMailbox;
+		volatile const uint32* receiveMailbox;
 
 		receiveMailbox = mailbox
 			+ (TERRA_SST_MBOX_RECV_OFFSET / sizeof(uint32));
@@ -3129,7 +3165,7 @@ post_sst_start_stream_ipc(void)
 			continue;
 
 		if ((sLastHostIpcIpcd & TERRA_SST_IPC_LARGE) != 0) {
-			volatile uint32* receiveMailbox;
+			volatile const uint32* receiveMailbox;
 
 			receiveMailbox = mailbox
 				+ (TERRA_SST_MBOX_RECV_OFFSET / sizeof(uint32));
@@ -3178,36 +3214,52 @@ copy_sst_firmware_image(const uint8* firmware, size_t firmwareSize,
 	bool linuxLoad;
 	bool sessionCopy;
 	bool safeImage;
+	bool headerOnly;
 
-	if (copyFlags == TERRA_SST_COPY_FLAG_CONFIGURE_SSP) {
+	/*
+	    Header-only operations: commands that should only be sent after
+	    the firmware is already loaded and running.
+	*/
+	headerOnly = (copyFlags & (TERRA_SST_COPY_FLAG_CONFIGURE_SSP
+		| TERRA_SST_COPY_FLAG_ROUTE_PLAYBACK
+		| TERRA_SST_COPY_FLAG_ALLOC_STREAM
+		| TERRA_SST_COPY_FLAG_START_STREAM)) != 0;
+
+	if (headerOnly) {
 		/*
-		    Isolated SSP diagnostic
-
-		    linux-reference-load now proves the corrected firmware copy and
-		    firmware-init IPC path. Re-copying the firmware while adding the
-		    SSP command has produced copy-path KDLs, which hides the question
-		    we actually need answered: is the SBA_HW_SET_SSP IPC safe?
-
-		    This operation intentionally does not parse or copy firmware and
-		    should normally be sent as a header-only request. It may only run
-		    after a previous request in this boot has loaded the firmware and
-		    acknowledged init IPC.
+		    These operations intentionally do not parse or copy firmware.
+		    They may only run after a previous request has successfully
+		    started the DSP and acknowledged init IPC.
 		*/
 		if (firmwareSize != 0 || selectedBlock != 0xffffffff
 				|| byteLimit != 0xffffffff || byteOffset != 0) {
 			return B_BAD_VALUE;
 		}
 
-		if (sLastShimStartStatus != B_OK || sLastIpcAckStatus != B_OK)
+		if (sSstRuntimeState < TERRA_SST_STATE_FIRMWARE_RUNNING)
 			return B_NOT_ALLOWED;
 
 		sLastFirmwareCopyFlags = copyFlags;
 		sLastFirmwareSelectedBlock = selectedBlock;
 		sLastFirmwareCopyStatus = B_OK;
-		status = post_sst_configure_ssp_ipc();
-		if (status == B_OK)
-			sSstRuntimeState = TERRA_SST_STATE_SSP_CONFIGURED;
-		return status;
+
+		if ((copyFlags & TERRA_SST_COPY_FLAG_CONFIGURE_SSP) != 0) {
+			status = post_sst_configure_ssp_ipc();
+			if (status == B_OK)
+				sSstRuntimeState = TERRA_SST_STATE_SSP_CONFIGURED;
+			return status;
+		}
+
+		if ((copyFlags & TERRA_SST_COPY_FLAG_ROUTE_PLAYBACK) != 0)
+			return post_sst_playback_route_ipcs();
+
+		if ((copyFlags & TERRA_SST_COPY_FLAG_ALLOC_STREAM) != 0)
+			return post_sst_alloc_stream_ipc();
+
+		if ((copyFlags & TERRA_SST_COPY_FLAG_START_STREAM) != 0)
+			return post_sst_start_stream_ipc();
+
+		return B_OK;
 	}
 
 	if (firmware == NULL)
@@ -3264,8 +3316,7 @@ copy_sst_firmware_image(const uint8* firmware, size_t firmwareSize,
 		return B_NOT_ALLOWED;
 
 	if (linuxLoad
-			&& (selectedBlock != 0xffffffff
-				|| byteLimit != 0xffffffff
+			&& (byteLimit != 0xffffffff
 				|| byteOffset != 0
 				|| (copyFlags & TERRA_SST_COPY_FLAG_ALL)
 					!= TERRA_SST_COPY_FLAG_ALL
@@ -3598,17 +3649,10 @@ copy_sst_firmware_image(const uint8* firmware, size_t firmwareSize,
 	if ((copyFlags & TERRA_SST_COPY_FLAG_IPC_VERSION) != 0)
 		(void)post_sst_get_fw_version_ipc();
 
-	if ((copyFlags & TERRA_SST_COPY_FLAG_CONFIGURE_SSP) != 0)
-		(void)post_sst_configure_ssp_ipc();
-
-	if ((copyFlags & TERRA_SST_COPY_FLAG_ROUTE_PLAYBACK) != 0)
-		(void)post_sst_playback_route_ipcs();
-
-	if ((copyFlags & TERRA_SST_COPY_FLAG_ALLOC_STREAM) != 0)
-		(void)post_sst_alloc_stream_ipc();
-
-	if ((copyFlags & TERRA_SST_COPY_FLAG_START_STREAM) != 0)
-		(void)post_sst_start_stream_ipc();
+	/*
+	    Note: post-boot IPCs moved to header-only section above to
+	    ensure they don't trigger firmware parsing/copying regressions.
+	*/
 
 	sLastFirmwareIramBytes = iramBytes;
 	sLastFirmwareDramBytes = dramBytes;
@@ -3768,6 +3812,7 @@ terra_sound_read(void* cookie, off_t position, void* buffer, size_t* _numBytes)
 	if (_numBytes == NULL)
 		return B_BAD_VALUE;
 
+	memset(report, 0, sizeof(report));
 	status = build_report(device, report, sizeof(report));
 	if (status != B_OK)
 		return status;
@@ -3892,6 +3937,7 @@ legacy_read(void* cookie, off_t position, void* buffer, size_t* _numBytes)
 	if (_numBytes == NULL)
 		return B_BAD_VALUE;
 
+	memset(report, 0, sizeof(report));
 	snprintf(report, sizeof(report),
 		"Terra sound driver\n"
 		"driver_build_tag: " TERRA_SOUND_BUILD_TAG "\n"
@@ -4155,11 +4201,16 @@ legacy_write(void* cookie, off_t position, const void* buffer,
 
 	copyFlags = request.flags;
 	firmwareSize = request.firmwareSize;
-	if (copyFlags == TERRA_SST_COPY_FLAG_CONFIGURE_SSP) {
-		if (firmwareSize != 0 || *_numBytes != sizeof(terra_sst_copy_request)
-				|| request.selectedBlock != 0xffffffff
-				|| request.byteLimit != 0xffffffff
-				|| request.byteOffset != 0) {
+
+	/*
+	    Handle header-only commands before any firmware allocation.
+	*/
+	if ((copyFlags & (TERRA_SST_COPY_FLAG_CONFIGURE_SSP
+			| TERRA_SST_COPY_FLAG_ROUTE_PLAYBACK
+			| TERRA_SST_COPY_FLAG_ALLOC_STREAM
+			| TERRA_SST_COPY_FLAG_START_STREAM)) != 0) {
+
+		if (firmwareSize != 0 || *_numBytes != sizeof(terra_sst_copy_request)) {
 			sLastFirmwareCopyStatus = B_BAD_VALUE;
 			*_numBytes = 0;
 			return B_BAD_VALUE;
@@ -4167,6 +4218,7 @@ legacy_write(void* cookie, off_t position, const void* buffer,
 
 		status = copy_sst_firmware_image(NULL, 0, copyFlags,
 			request.selectedBlock, request.byteLimit, request.byteOffset);
+
 		if (status != B_OK) {
 			sLastFirmwareCopyStatus = status;
 			*_numBytes = 0;
