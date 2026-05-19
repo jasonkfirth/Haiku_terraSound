@@ -369,7 +369,10 @@ parse_copy_flags(const char* text)
 static int
 mode_is_header_only(uint32_t copyFlags)
 {
-	return copyFlags == TERRA_SST_COPY_FLAG_CONFIGURE_SSP;
+	return (copyFlags & (TERRA_SST_COPY_FLAG_CONFIGURE_SSP
+		| TERRA_SST_COPY_FLAG_ROUTE_PLAYBACK
+		| TERRA_SST_COPY_FLAG_ALLOC_STREAM
+		| TERRA_SST_COPY_FLAG_START_STREAM)) != 0;
 }
 
 
@@ -411,7 +414,8 @@ main(int argc, char** argv)
 			"stage-iram, stage-dram, stage-ddr, safe-image, "
 			"linux-copy, linux-reference-copy, linux-load, linux-ssp, "
 			"copy-firmware, boot-firmware, configure-ssp, ssp-only, "
-			"route-playback, alloc-stream, start-stream, or tone.\n");
+			"route-playback, route-only, alloc-stream, alloc-only, "
+			"start-stream, start-only, or tone.\n");
 		return 1;
 	}
 
