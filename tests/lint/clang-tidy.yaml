@@ -1,0 +1,11 @@
+# Project: Haiku Terra Sound; File: clang-tidy.yaml
+# Purpose: Analyze correctness and performance while preserving Haiku interfaces.
+# Responsibilities: Enable analyzer, bugprone, portability and performance checks.
+# This file intentionally does NOT shrink ABI enums or ban kernel address casts.
+Checks: >-
+  -*,clang-analyzer-*,bugprone-*,performance-*,portability-*,misc-redundant-expression,
+  -bugprone-easily-swappable-parameters,-bugprone-reserved-identifier,
+  -performance-enum-size,-performance-no-int-to-ptr
+WarningsAsErrors: '*'
+HeaderFilterRegex: '.*terra_sound.*'
+# end of clang-tidy.yaml

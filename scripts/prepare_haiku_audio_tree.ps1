@@ -58,6 +58,6 @@ foreach ($driver in $drivers) {
     }
 }
 
-Write-Host "Staged Terra sound overlays into $haikuRoot"
+Write-Information -InformationAction Continue -MessageData "Staged Terra sound overlays into $haikuRoot"
 
 # end of prepare_haiku_audio_tree.ps1

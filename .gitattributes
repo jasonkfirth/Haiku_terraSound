@@ -1,0 +1,5 @@
+# Project: Haiku Terra Sound; File: .gitattributes
+# Purpose: Preserve executable shell scripts when checking out on Windows.
+# Responsibilities: Require LF for shell source; does NOT change other file types.
+*.sh text eol=lf
+# end of .gitattributes

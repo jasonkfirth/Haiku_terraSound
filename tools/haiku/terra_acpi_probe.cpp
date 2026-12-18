@@ -68,7 +68,7 @@ static const char* kCandidateMethods[] = {
 /* ------------------------------------------------------------------------- */
 
 static void
-print_result(const char* path, acpi_object_type* object)
+print_result(const char* path, const acpi_object_type* object)
 {
 	if (object == NULL) {
 		printf("%s: no result object\n", path);
@@ -103,7 +103,7 @@ print_result(const char* path, acpi_object_type* object)
 static void
 evaluate_path(int fd, const char* path)
 {
-	uint8 resultBuffer[1024];
+	alignas(acpi_object_type) uint8 resultBuffer[1024];
 	memset(resultBuffer, 0, sizeof(resultBuffer));
 
 	acpi_call_desc call;
@@ -124,7 +124,7 @@ evaluate_path(int fd, const char* path)
 		return;
 	}
 
-	print_result(path, (acpi_object_type*)resultBuffer);
+	print_result(path, reinterpret_cast<acpi_object_type*>(resultBuffer));
 }
 
 

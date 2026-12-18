@@ -58,6 +58,10 @@ if ($null -eq $jam) {
 Push-Location $haikuRoot
 try {
     & $jam -q terra_sound
+    $jamExit = $LASTEXITCODE
+    if ($jamExit -ne 0) {
+        throw "Haiku jam failed with exit code $jamExit. No artifact was selected."
+    }
 } finally {
     Pop-Location
 }
@@ -73,6 +77,6 @@ if ($null -eq $built) {
 
 New-Item -ItemType Directory -Force -Path $outRoot | Out-Null
 Copy-Item -LiteralPath $built.FullName -Destination (Join-Path $outRoot "terra_sound") -Force
-Write-Host "Driver artifact: $(Join-Path $outRoot "terra_sound")"
+Write-Information -InformationAction Continue -MessageData "Driver artifact: $(Join-Path $outRoot "terra_sound")"
 
 # end of build_haiku_audio_driver.ps1

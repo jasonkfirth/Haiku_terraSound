@@ -114,7 +114,7 @@ main(void)
 		"\\_SB_.PCI0.LPEA",
 		NULL
 	};
-	uint8_t resultBuffer[2048];
+	alignas(acpi_object_type) uint8_t resultBuffer[2048];
 	int fd;
 
 	fd = open("/dev/acpi/call", O_RDONLY);
@@ -125,7 +125,7 @@ main(void)
 	}
 
 	for (uint32_t i = 0; paths[i] != NULL; i++) {
-		acpi_object_type* object = (acpi_object_type*)resultBuffer;
+		acpi_object_type* object = reinterpret_cast<acpi_object_type*>(resultBuffer);
 		char methodPath[256];
 		int status;
 

@@ -6,68 +6,45 @@
 #
 #     Purpose:
 #
-#         Install the Terra sound kernel driver on the Haiku target over FTP.
+#         Reject the retired single-binary legacy installation workflow.
 #
 #     Responsibilities:
 #
-#         - upload the built driver
-#         - place it in Haiku's non-packaged kernel driver directory
-#         - publish the audio driver symlink
-#         - leave reboot control to the caller
+#         - direct callers to the verified device-manager installer
 #
 #     This file intentionally does NOT contain:
 #
-#         - building the driver
-#         - deleting unrelated target files
-#         - automatic reboot
+#         - file transfers, authentication, or reboot
 #
 
+[Diagnostics.CodeAnalysis.SuppressMessageAttribute(
+    'PSReviewUnusedParameter', 'HostName',
+    Justification = 'Retired compatibility entry point rejects every call before using parameters.') ]
+[Diagnostics.CodeAnalysis.SuppressMessageAttribute(
+    'PSReviewUnusedParameter', 'UserName',
+    Justification = 'Retired compatibility entry point rejects every call before using parameters.') ]
+[Diagnostics.CodeAnalysis.SuppressMessageAttribute(
+    'PSReviewUnusedParameter', 'Password',
+    Justification = 'Retired compatibility entry point rejects every call before using parameters.') ]
+[Diagnostics.CodeAnalysis.SuppressMessageAttribute(
+    'PSReviewUnusedParameter', 'Driver',
+    Justification = 'Retired compatibility entry point rejects every call before using parameters.') ]
+[Diagnostics.CodeAnalysis.SuppressMessageAttribute(
+    'PSAvoidUsingPlainTextForPassword', 'Password',
+    Justification = 'Retired entry point always throws before authentication or target access.') ]
+[CmdletBinding()]
 param(
-    [string]$HostName = "192.168.250.3",
+    [string]$HostName = "192.168.250.182",
     [string]$UserName = "user",
-    [string]$Password = "reddie",
+    [string]$Password,
     [string]$Driver = ""
 )
 
-Set-StrictMode -Version Latest
-$ErrorActionPreference = "Stop"
-
-$repoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
-if ($Driver.Length -eq 0) {
-    $Driver = Join-Path $repoRoot "out/haiku-driver/terra_sound"
-}
-
-if (-not (Test-Path -LiteralPath $Driver)) {
-    throw "driver binary not found: $Driver"
-}
-
-$remoteDriver = "/boot/home/config/non-packaged/add-ons/kernel/drivers/bin/terra_sound"
-$remoteLinkDir = "/boot/home/config/non-packaged/add-ons/kernel/drivers/dev/audio/terra_sound"
-
-$ftpScript = @"
-open $HostName
-$UserName
-$Password
-binary
-put "$Driver" "$remoteDriver"
-quit
-"@
-
-$ftpScript | ftp -n
-
-$commands = @"
-$UserName
-$Password
-mkdir -p $remoteLinkDir
-rm -f $remoteLinkDir/0
-ln -s ../../../bin/terra_sound $remoteLinkDir/0
-chmod 0755 $remoteDriver
-ls -l $remoteDriver $remoteLinkDir/0
-exit
-"@
-
-$commands | plink -telnet -batch $HostName
-
-Write-Host "Installed terra_sound. Reboot Haiku before reading /dev/audio/terra_sound/0."
+# A legacy and a device-manager copy have independent SST locks for the same
+# hardware. Keep this entry point so old instructions fail before target access.
+throw ('The legacy single-binary installer is retired. Use ' +
+    'scripts/haiku_lpe_owner_workflow.ps1 with a verified source stage: ' +
+    '-Phase Build, then -Phase Install. That workflow installs the codec and ' +
+    'LPE owner together and verifies their hashes. No target changes were made.')
 
 # end of install_haiku_audio_driver.ps1

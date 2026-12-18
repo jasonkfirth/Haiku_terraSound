@@ -1290,7 +1290,7 @@ Use `plink` from this Windows host:
 ```powershell
 @'
 user
-reddie
+[credential redacted from repository notes]
 listdev
 grep -i -E 'audio|sound|hda|i2s|sst|sof|codec|realtek|rt56|alc|cras|2284' /boot/system/var/log/syslog
 ls -l /dev/audio /dev/sound /dev/mixer 2>/dev/null
@@ -1310,6 +1310,68 @@ The codec, ACPI nodes, and LPE MMIO resources are now confirmed on hardware.
 The remaining sound work is not an HDA problem; it is the Intel Atom SST/LPE
 firmware, mailbox, DMA, SSP2, and RT5650 routing path used by Linux and
 ChromeOS.
+
+## 2026-07-27: R72 SSP2 RXD baseline
+
+An owner-only build added read-only SSP2 RXD sampling to the existing
+1,024-round physical-pin report. The target-native strict build passed, the
+owner was installed with a timestamped backup, and the R72 codec driver hash
+remained unchanged.
+
+The first post-reboot producer pass did not reach hardware because firmware
+runtime was zero. It was not counted as an RXD result. One guarded `safe-load`
+then returned status zero. The single loaded pass reached runtime state 5 and
+completed 200 callbacks and 48,000 frames.
+
+The in-tone report showed:
+
+```text
+nonzero bytes                 960
+ring bytes                  96960
+hardware bytes              95040
+period interrupts             101
+underruns                       0
+unknown interrupts              0
+clk                   0x03 / 511
+frame sync            0x03 /  16
+TXD                   0x03 / 330
+RXD                   0x01 /   0
+MCLK                  0x03 / 559
+```
+
+The exact two-period, 1,920-byte firmware depth remained intact. The machine
+did not panic, enter the debugger, or lock, and Telnet remained reachable.
+Evidence is retained in:
+
+```text
+out/playback-evidence/20260727_rxd_activity_loaded_pass2/telnet.txt
+```
+
+RXD staying low is the playback-only baseline, not proof of a codec failure.
+The codec still has `TDM_CTRL2 = 0x0000`, which places the unpowered IF_ADC1
+capture source first. Linux defines `TDM_CTRL2[4:0] = 12` as the
+`DAC_REF/IF_ADC1/IF_ADC2/Null` order. That supported source is the next narrow
+codec diagnostic, provided the full register is saved, the masked write is
+verified, and the exact original value is restored on every exit.
+
+## 2026-08-09: Hardware-mixer bypass candidate
+
+Known-good Linux and Windows speaker playback rules out the earlier physical
+speaker diagnosis. A renewed Linux comparison found that Haiku's three SST
+gain values, all active-low RT5650 speaker-mixer switches, speaker volume,
+speaker output mixer, class-D ratio, and DAPM power state already match the
+Terra UCM and codec driver. The absence of `multi_audio` mixer controls does
+not mute this fixed route because the driver programs it directly.
+
+R83 source now contains a serialized codec-local diagnostic that routes the
+800 Hz haptic source through Stereo DAC MIXR and DAC R1 directly to SPOL. This
+bypasses SPK MIXL and SPKVOL L without changing SST, DMA, firmware, or the
+class-D/output-pin boundary. The host register model passed the exact route,
+2.26-second bound, I2C ownership, and complete register-restore checks.
+
+No R83 target artifact was built, installed, or executed. The target remained
+on R82 because FTP data transfer timed out and target-initiated HTTP and raw
+TCP staging could not reach the workstation. sshd was intentionally not used.
 
 /* end of audio_probe_notes.md */
 
@@ -6833,3 +6895,790 @@ Local safety patch under build tag 2026-05-18-selected-linux-copy-1:
 
 Purpose: prevent accidental re-entry into the known broad-copy KDL path while
 we identify which block/range is actually unsafe.
+
+## 2026-07-22: DRAM map-only KDL and ACPI ownership port
+
+Target build `2026-07-22-crash-hardening-1` passed an ordinary report read,
+firmware validation, reset-only, and IRAM map-only. The immediately following
+DRAM map-only request never returned. Ping and Telnet remained unavailable,
+which is consistent with the target stopping in KDL. No firmware bytes were
+copied and no DSP start or stream command was issued.
+
+This isolates a crash-class problem in the raw DRAM mapping path itself. The
+old diagnostic driver derived physical addresses from constants but did not
+own the `808622A8` ACPI device. Linux does the opposite: `sst_acpi.c` binds to
+`808622A8`, gets LPE memory resource index `0`, gets firmware/DDR memory
+resource index `2`, and selects IRQ resource index `5` before firmware work.
+
+Local build `2026-07-22-lpe-acpi-owner-1` starts the Haiku port of that model:
+
+- `TerraSstLpe.cpp` binds to ACPI HID `808622A8`.
+- The driver requests `_PS0` and walks `_CRS` through Haiku's ACPI device
+  module.
+- It requires the Terra layout of three fixed-memory resources and at least
+  six IRQ resources.
+- Resource ranges are checked for minimum size and address overflow.
+- A seqlock protects the live resource snapshot used by diagnostic reads.
+- The owner is kept loaded so the ACPI context survives after enumeration.
+- All operational IRAM, DRAM, SHIM, mailbox, and firmware-memory address
+  derivation now starts from the attached ACPI snapshot.
+- The 8 KiB legacy report was removed from the kernel stack and moved to
+  semaphore-protected driver storage with additional capacity for ACPI state.
+- No memory is mapped automatically during attach.
+- DRAM and firmware-memory operations remain disabled until the attach-only
+  build is verified on the Chromebook and the previous KDL stack is captured.
+
+The local driver and helper pass strict C++ syntax checks with warnings treated
+as errors, including conversion, sign-conversion, and useless-cast warnings.
+The new owner and helper also pass cppcheck warning, performance, and
+portability analysis.
+
+## 2026-07-26 - Safe-copy preflight photo identifies source-side regression
+
+Build tested:
+
+- `2026-07-26-safe-fw-premap-1`
+
+Operation:
+
+```sh
+terra_sst_firmware_copy ... safe-copy
+```
+
+The user photographed the KDL screen before reboot. The relevant driver frames
+are:
+
+```text
+firmware_range_is_all_zero
+get_firmware_zero_fill_write_size
+prepare_safe_firmware_mappings
+copy_sst_firmware_image
+legacy_write_locked
+```
+
+This is not an SST MMIO fault. `prepare_safe_firmware_mappings()` ran before
+`reset_sst_dsp_for_firmware_copy()` and attempted to classify whole payload
+blocks by reading the request's kernel firmware buffer. The page fault occurred
+inside that source-byte scan, before the driver reset the DSP, mapped a target
+firmware block, or performed an MMIO store.
+
+The source history explains the regression:
+
+- `2026-05-18-linux-word-count-1` successfully copied and booted this exact
+  firmware.
+- Its Linux path copied `block->size / 4` words for every non-custom block.
+- It did not call `firmware_range_is_all_zero()` in Linux mode.
+- Later safe-image work changed the zero-fill condition from `!linuxLoad` to
+  `!linuxLoad || safeImage`.
+- `safe-copy` combines `LINUX_LOAD` and `SAFE_IMAGE`, so that condition made
+  the supposedly Linux-shaped path run the extra whole-block classifier.
+- The premap experiment moved the same classifier even earlier and made it the
+  first failing frame.
+
+Correction prepared:
+
+- Build tag: `2026-07-26-linux-word-source-1`.
+- Remove the pre-reset mapping experiment.
+- Keep the already validated fixed copy plan.
+- Keep the per-request kernel firmware buffer as the source.
+- Reset before firmware target access.
+- Map one exact firmware block at a time.
+- In Linux mode, copy only complete dwords and do not call the zero-fill
+  classifier or Terra selected-range policy.
+- Keep the safe flag only as authorization for the exact broad Linux word-copy
+  transaction.
+
+Expected Linux-copy totals for this firmware remain:
+
+```text
+IRAM 75152
+DRAM 159472
+DDR 465328
+```
+
+The DDR total is two bytes smaller than the payload total because block 1 is
+103794 bytes and Linux copies only 103792 complete-dword bytes.
+
+No target retry should occur until this correction passes the strict Haiku
+build and a clean parser-only reboot gate.
+
+## 2026-07-26: Exact R52 equivalence correction before another target run
+
+The complete exact R52 audio references are now local:
+
+```text
+ChromiumOS kernel  72862e82e8292ef7a71217fa974779a1289d1391
+coreboot           16c7b5486befd73c3e31624970ba1c97e526676f
+depthcharge        bc81edff82fb19a7b905efd415847d3476e2661f
+board overlays     fa240298fbf4b26fbd2824ac1254188b704f56d6
+```
+
+The earlier playback assumptions were not equivalent to that source:
+
+* Exact R52 front-end PCM is stereo S16_LE. S24_LE applies to the separate
+  SSP codec backend.
+* Exact R52 does not contain the later temporary 240-frame period constraint.
+  Haiku may use 240 frames as an intentional 5 ms period, which is 960 bytes,
+  not 1,920 bytes.
+* The packed stream-one timestamp address is `0xff34484c`, not the stale
+  experimental value `0xff344850`.
+* Terra UCM enables only `codec_out0 <- pcm0_in` for this playback path and
+  uses gain ramp 50.
+* The SST busy interrupt must remain masked while START state is being
+  published, then be unmasked. The previous code never performed that final
+  unmask.
+* DROP and FREE contain only the eight-byte DSP header. The previous DROP
+  added a two-byte payload.
+* The kernel playback path must own the exact RT5650 reset, five private
+  patches, ASRC4 and RT5650 patches, AIF1/TDM/PLL configuration, Terra UCM
+  speaker mixers, and focused DAPM power sequence.
+
+The source-equivalent candidate is now recorded under build tag
+`2026-07-26-r52-equivalent-speaker-3`. The final codec review also added
+Haiku I2C bus ownership, the exact Linux depop and bias settling sequence, and
+single-instance SST ownership. The production workflow no longer installs a
+second copy under `drivers/bin`; firmware, reports, and playback use the one
+device-manager instance. The native build passed on hrev59869 with Haiku GCC
+13.3.0, and the retrieved artifacts matched the target manifest. The full
+source evidence and target-test gate are in
+`docs/linux_haiku_equivalence_audit.md`.
+
+## 2026-07-26: Source-equivalent target test
+
+The target workflow built and installed
+`2026-07-26-r52-equivalent-speaker-3`, removed the active legacy duplicate,
+and rebooted cleanly. The target artifact hashes were:
+
+```text
+terra_sound                 b9de49cb622a95cce94540881d8f56951dac155c68908c8eabe4c8e867b81896
+terra_sst_lpe               6650c8db38ef640682b6eea7c7135a844c324f9046f03d3e8005f6288d81e6b7
+terra_sst_firmware_copy     19cd09cf2b189b15ed1075c6cff9a350f3bdc13d9cce5e3ac6b84ba163f6971b
+terra_media_tone_test       8714d55da9411d17ad2a8ebe4b24e033827cbb519c34374b5663c6f8529973ec
+```
+
+The reboot verification found one node at
+`/dev/audio/hmulti/terra_sound/0`, the expected ACPI memory resources and IRQ
+29, RT5650 IDs `0x10ec` and `0x6419`, and successful parser-only validation of
+all 701,694 firmware bytes.
+
+The exact guarded firmware load succeeded without a kernel fault:
+
+```text
+flags             0xc0300007
+IRAM copied       75152
+DRAM copied       159472
+DDR copied        465328
+firmware init IPC acknowledged
+runtime           4
+```
+
+The subsequent one-second Media Kit tone request started the complete playback
+path. At the external 12-second bound, the driver reported:
+
+```text
+codec initialized=yes playback=yes
+interrupt installed=yes irq=29
+runtime=5 buffers=yes ssp=yes route=yes
+stream allocated=yes running=yes
+period=2137 underrun=0 unknown=0
+last async command=0x000a pipe=0x90
+```
+
+The period count and 5 ms geometry account for about 10.7 seconds of clean
+buffer exchange. The machine remained reachable and did not enter KDL.
+
+The tone client did not return from Media Kit teardown before the external
+timeout, so it exited with status 124 without printing callback totals. A
+read-only follow-up found no remaining tone process. Media Server and the media
+add-on server still owned the global audio output, and the driver continued to
+acknowledge clean period interrupts. This is enough to verify the SST
+transport and multi_audio buffer-exchange implementation, but not audible tone
+output or the driver's final-close DROP/FREE path.
+
+Testing stopped at that bounded userland timeout. No service restart, second
+playback attempt, additional firmware command, or raw hardware operation was
+performed.
+
+## 2026-07-26: Media Kit clock failure identified
+
+The full current-boot syslog explains the tone client's timeout. Both the tone
+producer and `media_addon_server` entered the debugger:
+
+```text
+DEBUGGER: BTimeSource::RealTimeFor: performance time too large
+```
+
+This is not an SST firmware or codec crash. Haiku's
+`MultiAudioNode::_OutputThread()` calls `BufferExchange()` but ignores its
+return status. Its local `multi_buffer_info` initializes only the info size and
+two cycle fields. When the Terra driver returned `B_NO_INIT` before firmware
+was ready, the add-on continued with uninitialized `played_real_time` and
+`played_frames_count` fields and retried without any pacing. Those values were
+fed to `TimeComputer`, which corrupted the physical output time source and put
+both Media Kit control threads into the debugger.
+
+The eventual death of `media_addon_server` closed the driver normally. The
+read-only report afterward showed runtime state 4, codec playback off, no
+installed interrupt handler, no allocated or running stream, no buffers, no
+SSP route, and no teardown error. This confirms that DROP, FREE, route removal,
+SSP shutdown, codec shutdown, and DMA release completed after final close.
+
+Candidate build `2026-07-26-r52-media-clock-1` makes these corrections:
+
+* A pre-firmware exchange returns a complete software-paced 5 ms clock record
+  without touching SST, codec registers, or DMA hardware.
+* The frame clock remains monotonic when the hardware pipeline takes over.
+* The cycle starts at hardware buffer zero and the first period interrupt
+  advances to buffer one, matching Haiku HDA's current-buffer convention.
+* Timeout and underrun paths preserve valid exchange timestamps because
+  MultiAudioNode ignores the returned error status.
+* The device report counts software and fallback exchanges and records nonzero
+  bytes and a checksum from each completed hardware period.
+* The bounded tone helper emits unbuffered start, data-disabled, and stop
+  markers so a later timeout identifies the exact lifecycle step.
+
+The corrected driver passes strict local GCC and Clang syntax gates, cppcheck,
+shell syntax validation, PowerShell parsing, and `git diff --check`. The native
+target build did not run because the Chromebook became unreachable while an
+earlier read-only `/boot/home` file search was still active. No new driver was
+installed and no audio hardware command was sent after that loss of contact.
+
+## 2026-07-26: Media-clock firmware-copy regression and R52 mapping correction
+
+Build `2026-07-26-r52-media-clock-1` later built, installed, and booted. Its
+read-only verification passed and showed no copied firmware. The first exact
+guarded firmware load then stopped the machine in KDL. The photographed driver
+frames are:
+
+```text
+get_firmware_write_target()
+copy_firmware_block()
+copy_sst_firmware_image()
+legacy_write_locked()
+terra_sound_write()
+```
+
+This is an audio-driver failure. It is unrelated to the separate login-team VM
+assert photographed during an earlier reboot.
+
+Binary comparison:
+
+```text
+speaker-3 terra_sound
+  b9de49cb622a95cce94540881d8f56951dac155c68908c8eabe4c8e867b81896
+
+media-clock-1 terra_sound
+  c18657990ccd00fce08492e42128c9d52de721b8441f41d4a26233d9ecc2d859
+```
+
+The compiled instruction bodies and stack-frame sizes of
+`get_firmware_write_target()`, `copy_firmware_block()`,
+`copy_sst_firmware_image()`, and `legacy_write_locked()` are identical between
+the surviving and crashing binaries, apart from normal relocated addresses.
+The Media Kit clock work did not directly modify the firmware-copy routine.
+The result is still a regression because the test exposed a latent unsafe path
+that the earlier equivalence audit had incorrectly accepted.
+
+The missed R52 difference is mapping ownership:
+
+* R52 `sst_acpi.c` maps IRAM, DRAM, SHIM, mailbox, and DDR once during the
+  `808622A8` ACPI probe.
+* R52 stores all five pointers in the SST context for the device lifetime.
+* R52 `sst_loader.c` writes to `ctx->{iram,dram,ddr} + ram_offset`.
+* Reset, IPC, and interrupt handling reuse `ctx->{shim,mailbox}`.
+* R52 does not create and delete a virtual mapping for each firmware block or
+  IPC transaction.
+
+The Haiku ACPI owner had started claiming the correct device and physical
+resources, but the sound driver still created and deleted operational mappings
+on demand. Earlier May notes explicitly identified this as non-equivalent
+before ACPI ownership existed. The later audit failed to revisit mapping
+lifetime after ownership was added.
+
+Local candidate `2026-07-26-r52-owner-mapping-1` corrects that architecture:
+
+* The ACPI owner maps all five R52 SST regions uncached after validating the
+  exact resource extents.
+* The synchronized owner snapshot publishes their kernel pointers and sizes.
+* Firmware copy forms the destination directly from the stable mapping and
+  checked RAM offset.
+* SHIM reset/start, DCCM, mailbox IPC, stream commands, and the interrupt
+  handler reuse the same owner mappings.
+* Operational SST code no longer creates or deletes VM areas.
+* `get_firmware_write_target()` is removed.
+
+Local cppcheck, shell syntax, and `git diff --check` gates pass.
+
+## 2026-07-27: Stable mapping retest and Media Kit clock priming
+
+The owner-mapping build compiled natively, installed, rebooted, and passed the
+read-only resource and parser gate. All five stable mappings matched the exact
+R52 resource sizes. A single guarded `safe-load` then copied and initialized
+the firmware without a page fault:
+
+```text
+IRAM copied: 75152
+DRAM copied: 159472
+DDR copied: 465328
+runtime: 4
+```
+
+The subsequent bounded playback still reached
+`BTimeSource::RealTimeFor: performance time too large`. The post-test period
+count initially looked too fast, but its frame total and wall-time span showed
+the expected 200 periods per second. SST fragment programming, the 240-frame
+period, and interrupt acknowledgement were not the problem.
+
+The remaining race was in first-exchange ordering. MultiAudioNode calls
+`PublishTime(-50, 0, 1.0f)` before starting its output thread. If the first
+`B_MULTI_BUFFER_EXCHANGE` synchronously performs the full codec and DSP setup,
+a producer can schedule against that provisional time source while setup is
+still running. TimeComputer then receives its first hardware timestamp and
+rebases performance time near zero, leaving the already scheduled event more
+than Haiku's allowed float-precision window away.
+
+Build `2026-07-27-r53-media-prime-1` returns one complete software-paced 5 ms
+exchange after `B_MULTI_GET_BUFFERS` and before synchronous pipeline setup.
+This does not touch firmware, MMIO, the codec, or DMA. It only establishes the
+time-source base that MultiAudioNode expects before producers can schedule.
+
+Target result:
+
+```text
+safe firmware load status: 0
+tone process status: 0
+tone callbacks: 200
+tone frames: 48000
+format error: no
+software exchanges: 1
+fallback exchanges: 0
+underruns: 0
+unknown interrupts: 0
+```
+
+The helper printed `TERRA_TONE_STOPPED` and
+`TERRA_BOUNDED_TONE_COMPLETE` before the external 12-second bound. No tone
+process remained. The current boot log contains no `BTimeSource` debugger
+entry, page fault, assertion, or panic. Media Server retains its normal global
+output stream after the short producer exits, so the SST stream and codec
+remain active until the output node is closed. Audible output still needs
+human confirmation.
+
+## 2026-07-27: Headphone-to-microphone analog evidence
+
+The Chromebook moved to `192.168.250.3`. Its headphone jack was connected to
+the Windows development machine's Realtek microphone input. A six-second
+48 kHz mono recording covered one complete bounded 440 Hz tone request.
+
+The software and driver side completed:
+
+```text
+tone process status: 0
+callbacks: 200
+frames generated: 48000
+format error: no
+nonzero shared-ring periods: 201
+SST underruns: 0
+SST unknown interrupts: 0
+```
+
+The captured analog signal did not contain the requested tone:
+
+```text
+capture peak: -36.0 dBFS
+best 440 Hz window RMS: -49.8 dBFS
+440 Hz above neighboring bins: 0.7 dB
+440 Hz rise over baseline: 0.0 dB
+```
+
+This separates the playback result into two proven parts. Media Kit delivered
+nonzero PCM to the Terra driver's shared ring, and the SST stream continued
+producing clean period interrupts. The Chromebook headphone jack did not
+produce a detectable 440 Hz analog signal.
+
+That result agrees with the active codec source. `TerraRt5650Codec.cpp`
+explicitly implements only the internal-speaker playback path and excludes
+headphone and jack policy. Exact R52 Linux routes the external headphone
+endpoint through `HPOL` and `HPOR`, which the current Haiku component never
+enables. The analog result therefore proves that headphone playback is not
+implemented by this build; it does not disprove the separately routed internal
+speakers.
+
+The retained WAV and analysis are under
+`out/playback-evidence/20260727_064603`.
+
+## 2026-07-27: R54 headphone route and side-effect-register correction
+
+Build `2026-07-27-r54-headphone-1` ported Terra's exact R52 headphone route:
+
+- `DAC L1/R1 -> HPOVOL MIXL/R -> HPO MIX -> HP amp -> HPOL/HPOR`
+- the active-low UCM mixer and channel switches
+- the HP volume, mixer, LDO2, JD1, and microphone-detection DAPM supplies
+- the RT5650-specific charge-pump, depop, DCC, and amplifier sequence
+- Terra's CRAS headphone cap of -13.5 dB
+- explicit removal of the reset-on class-D bits while headphones are selected
+
+The strict in-memory RT5650 register model verified startup, shutdown, and an
+injected mid-depop rollback before installation. The first hardware attempt
+did not crash or enter the debugger. It failed safely with:
+
+```text
+pipeline status:       0x80000010
+SST runtime:           4
+stream allocated:      no
+period IRQ installed:  no
+nonzero PCM periods:   0
+codec playback:        no
+headphone amp:         stopped
+```
+
+The bounded producer returned normally but reported `TERRA_TONE_DATA_DISABLED`.
+The recorded WAV contained a broadband transient with a -5.5 dBFS peak, not a
+coherent 440 Hz signal. The driver never observed PCM in its shared ring, so
+that capture is not an analog playback result.
+
+Review against Linux found that R54 used checked write-and-readback operations
+for the active depop, charge-pump, and private headphone registers. Linux R52
+uses `snd_soc_write()` or `regmap_write()` once for those side-effect
+registers. Immediate reads are not part of the proven sequence and can occur
+while the analog circuit is transitioning.
+
+Build `2026-07-27-r55-headphone-io-1` therefore retains write-status checking
+but removes the extra readbacks from that analog sequence. It also preserves
+the exact codec failure stage, register, value, and status before rollback,
+plus the high-level SST pipeline stage. Its strict native build and all
+offline register-model tests passed. Artifact:
+
+```text
+terra_sound  cad70fe7326396afaa3227c8917299b9cc4a3a8dc1564ed740743d3b51a0d687
+```
+
+R55 was installed at
+`/boot/home/config/non-packaged/add-ons/kernel/drivers/audio/terra_sound`.
+It requires a manual cold boot because the preceding software reboot request
+hard-locked without producing a panic or debugger entry.
+
+## 2026-07-27: R55 and R56 stable transport result
+
+After the manual boot, R55 completed its guarded firmware load and bounded
+playback without a kernel panic. Removing the unnecessary 100 ms delay after
+DSP acknowledgement produced R56, tagged
+`2026-07-27-r56-linux-ack-1`. Its pipeline setup completed in 445 ms.
+
+The post-test report provided a durable separation between PCM transport and
+analog output:
+
+```text
+runtime state: 5
+period interrupts: 21423
+software exchanges: 1
+hardware exchanges: 21423
+fallback exchanges: 0
+nonzero periods during tone: 201
+underruns: 0
+```
+
+The captured microphone input did not contain a coherent 440 Hz tone. Media Kit
+therefore filled nonzero shared-ring periods and SST consumed them at the
+expected interrupt cadence, but the downstream DSP, SSP, and codec path did not
+produce a detectable headphone signal.
+
+The retained R56 capture is:
+
+```text
+out/playback-evidence/20260727_103717/chromebook-headphone-loopback.wav
+SHA-256 455B390D1E3D70BB2DC800DFE7CC103D9D0D68C79CBBC71C2FCE5D02641CDB26
+```
+
+## 2026-07-27: R57 gain-cell correction and hard lock
+
+Comparison with the exact R52 `sst-atom-controls.h` found that the driver had
+reused software-mixer endpoint IDs for gain cells:
+
+```text
+incorrect mixer endpoint    correct gain instance zero
+0x90ff media1_in            0x9000
+0x8dff pcm0_in              0x8d00
+0x02ff codec_out0           0x0200
+```
+
+The low `0xff` byte is `SST_DEFAULT_CELL_NBR` for the software mixer. Linux gain
+controls use `path_index | instance_id`, and Terra UCM selects instance zero.
+Its 80 percent setting maps to unity gain in the R52 -1440 to 360 range; the
+UCM ramp value is 50 and the gain switch is not muted.
+
+R57, tagged `2026-07-27-r57-gain-cell-1`, built natively, passed the offline
+codec model, installed, rebooted, and passed parser and ownership verification.
+Its driver SHA-256 was:
+
+```text
+2A21682A571818C9AE9B539A19DB7A023CB03DD9AE033F6D5E8A1EF577D8E5E5
+```
+
+One guarded safe-load completed and left the driver at runtime state 4. The one
+actual recorded playback request then printed:
+
+```text
+TERRA_TONE_STARTED performance_time=6885 latency=16349
+```
+
+No data-disabled, stopped, or completion marker followed. Telnet and TCP port
+23 stopped responding, so the machine was treated as hard locked. No remote
+reboot, second playback request, service restart, or additional hardware
+command was attempted.
+
+The final 6.986-second, 48 kHz mono capture is:
+
+```text
+out/playback-evidence/20260727_r57_gain_cell/chromebook-headphone-loopback-r57-final.wav
+SHA-256 4F6C490AE968A99916E1353B4E098F0EDD3C96F7C073EE35E7CB3A5EB5FA0FFA
+```
+
+It contains a -5.41 dBFS near-DC transient beginning around 6.4 seconds, not a
+tone. The strongest 440 Hz window is -50.59 dBFS and 4.05 dB below the mean of
+the neighboring 400 and 480 Hz components. The complete analysis is retained
+beside the WAV in `analysis.txt`.
+
+## 2026-07-27: R58 post-allocation gain correction
+
+The post-lock source review found a second, independent gain mismatch:
+
+* R52 defines `media1_in` as a dynamic front-end path created by
+  `ALLOC_STREAM`.
+* Its `media1_in` DAPM widget has no event that sends gain during route power.
+* `sst_media_prepare()` allocates the stream.
+* `soc_pcm_prepare()` subsequently powers the stream and calls the CPU DAI
+  digital-unmute callback.
+* `sst_media_digital_mute()` sends the `media1_in` gain at that point, before
+  trigger START.
+
+R57 sent the corrected `0x9000` gain during route setup, before firmware had
+created the Media1 pipe. That is the most direct source mismatch in the
+hard-lock path, although the lock prevented a final driver report that could
+identify the exact IPC where firmware stopped.
+
+Local candidate `2026-07-27-r58-post-alloc-gain-1` now uses:
+
+```text
+static route and gains -> ALLOC_STREAM -> media1_in gain -> START_STREAM
+```
+
+The static `pcm0_in` and `codec_out0` gains remain in route power-up. Exact
+Terra coreboot source was also checked and confirms that platform clock zero is
+already configured as an always-running 19.2 MHz LPE codec clock, so no
+speculative PMC clock write is justified.
+
+R58 passes local whitespace and static source checks. It has not been built,
+installed, or tested because the target remains hard locked.
+
+## 2026-07-27: R59 second offline pre-live audit
+
+No target operation was performed during this pass. The exact R52 transport,
+firmware, interrupt, DAPM, machine, and RT5650 sources were compared again
+with the Haiku implementation before allowing another live build.
+
+The transport command encoding and hardware lifetime path still reconcile with
+R52. The review found three local implementation problems:
+
+* Static route IPC used signal-flow ordering instead of Linux's actual DAPM
+  widget sequence classes. R59 sends codec_out0 setup, the mixers, then the
+  path widgets and uses the corresponding path-before-mixer shutdown order.
+* GET_BUFFERS could race final close while copying descriptors from the shared
+  area. It now holds the operation semaphore until every user copy completes
+  and publishes the configured state only on complete success.
+* BUFFER_EXCHANGE could race final close while waiting on the period semaphore
+  or inspecting the kernel buffer clone. It now retains the operation
+  semaphore through the bounded wait and result copy. The ISR remains
+  independent of that semaphore.
+
+Haiku's USB audio source was used to settle the shared-area ownership question.
+Its public `create_area(B_ANY_ADDRESS)` plus kernel `clone_area()` pattern is
+the correct precedent, so no private VM API was introduced.
+
+Candidate `2026-07-27-r59-prelive-audit-1` passes strict GCC syntax and warning
+checks, GCC `-fanalyzer`, the RT5650 register-model test, focused cppcheck,
+script parsing, static order and lifetime assertions, and `git diff --check`.
+It remains unbuilt and uninstalled on the target. R57 must not be replayed.
+
+## 2026-07-27: R57 panic identified as x86-64 red-zone corruption
+
+The retained crash photograph shows `aud_io output` faulting at address `0x14`
+in `fill_sst_dsp_header()+0x42`, called from stream allocation and
+`B_MULTI_BUFFER_EXCHANGE`.
+
+The exact R57 binary instruction at that offset is:
+
+```text
+mov %dx,0x4(%rax)
+```
+
+The header pointer had therefore changed to `0x10`. R57's disassembly explains
+how: the standalone build omitted Haiku's mandatory `-mno-red-zone` kernel
+flag. The leaf helper stored its pointer and scalar arguments below `rsp`
+without reserving a stack frame, where interrupt entry may overwrite them.
+
+All retained standalone Terra driver artifacts have the same build defect.
+This is independent of the SST and RT5650 source-equivalence findings and is a
+credible common cause for several timing-sensitive historical crashes.
+
+R60, tagged `2026-07-27-r60-kernel-abi-1`, applies Haiku's relevant kernel C++
+flags to every sound-driver and LPE-owner object. The native build script now
+disassembles the header helper and stops unless it reserves stack space. The
+gate rejects a locally generated red-zone probe and accepts the corresponding
+`-mno-red-zone` object.
+
+## 2026-07-27: R60 native build and guarded live result
+
+R60 compiled natively on hrev59869 with GCC 13.3.0. The target-side gate and a
+separate inspection of the linked module both confirmed that
+`fill_sst_dsp_header()` reserves 24 bytes below `rsp` before spilling its
+arguments. Both kernel modules retain their `_KERNEL_` dependencies.
+
+Installed artifact hashes:
+
+```text
+terra_sound                 37dea1ae2d696a032ab207477b59863dce86b0467fc3dca6480bd829cd8f1904
+terra_sst_lpe               12ff19fbe001bdaedb84ccd45ef36a0f11a194870959a626bc57e7f1b8bb33c6
+terra_sst_firmware_copy     19cd09cf2b189b15ed1075c6cff9a350f3bdc13d9cce5e3ac6b84ba163f6971b
+terra_media_tone_test       1c37d0b46e1f28c82ae3c05dbbf2f8b6a3c1b27feab166e3c661a75816e05f03
+```
+
+The fresh boot published the Terra multi_audio node and reported all five
+Linux-lifetime SST mappings. A single guarded firmware load returned status
+zero and reached runtime state 4:
+
+```text
+IRAM copied       75152
+DRAM copied       159472
+DDR copied        465328
+firmware status   0x00000000
+```
+
+No kernel panic or page fault appeared. The one bounded tone client was then
+run under a 12-second target-side timeout. It returned status 124 without a
+tone marker because the request failed in Haiku userland:
+
+```text
+debug_server: Thread 239 entered the debugger: Segment violation
+mixer.media_addon AudioMixer::Connected() + 0x126
+```
+
+The driver report after that failure proved that the mixer never reached
+Terra:
+
+```text
+runtime           4
+buffers           no
+pipeline attempted no
+stream allocated  no
+software exchanges 0
+hardware exchanges 0
+period interrupts 0
+```
+
+The machine remained reachable. No second playback request, media-service
+restart, or additional hardware operation was attempted.
+
+## 2026-07-27: telnetd panic is an hrev59869 VM-cache defect
+
+The later `telnetd` panic photograph shows no Terra audio frame. It fails in
+`VMCache::Delete()` during team teardown because a modified page reaches
+`vm_page_free_etc()`.
+
+Exact hrev59869 source review traced this to commit `3bfaa91290`. That change
+made the free path reject modified pages after their cache reference has been
+cleared and updated `_FreePageRange()` to move such pages to the cached state.
+It did not add the same transition to `VMCache::Delete()`. The standalone
+patch under `patches/haiku/` supplies that missing transition and passes an
+apply check against the tagged source.
+
+Until a patched kernel is installed, use one Telnet session for a related
+command group. Process exit itself is the trigger boundary, so repeatedly
+opening short sessions unnecessarily increases exposure. This containment
+does not alter the audio driver.
+
+## 2026-07-27: R72 valid loaded pass
+
+The final Linux comparison found no mismatch in multi_audio cycle semantics,
+PCM allocation geometry, firmware channel map, gain payload, gain mute
+semantics, route order, SSP payload, RT5650 DAI format, TDM slot assignment,
+PLL/ASRC setup, headphone mixer controls, or the RT5650 depop sequence.
+
+One bounded test reused the active runtime-state-5 firmware and made no
+installation or restart. It completed cleanly:
+
+```text
+callbacks                        200
+frames                         48000
+nonzero periods             402 -> 603
+period interrupts        679871 -> 683405
+firmware underruns                 0
+unknown interrupts                 0
+ring minus hardware bytes       1920
+```
+
+The live codec snapshot and SSP status retained the expected values. No
+panic, debugger entry, hard lock, or Media Kit crash occurred.
+
+The simultaneous microphone recording did not contain a coherent 440 Hz
+component. Its two channels measured about -97.9 dBFS at the best 440 Hz bin
+with less than 0.7 dB prominence. Combined with the earlier live BCLK, frame
+sync, MCLK, and nonzero TXD evidence, this confines the remaining fault to
+the codec receive/DAC/headphone path or the external analog measurement. It
+does not support another firmware, DMA, IRQ, buffer-exchange, gain, or SSP
+change.
+
+## 2026-07-27: R72 status captured during nonzero playback
+
+One evidence-only pass read the report 350 ms into the bounded loud tone.
+It made no installation, firmware, or service change. The producer completed
+200 callbacks and 48,000 frames with status zero.
+
+The report observed 960 nonzero bytes in the 960-byte completed period and
+checksum `0x9832d608`. The physical pad sampler saw both logic states on MCLK,
+BCLK, frame sync, and TXD, including 306 TXD transitions. Firmware ring and
+hardware byte counts remained exactly 1,920 bytes apart. Underrun and unknown
+interrupt counts remained zero. Every reviewed codec register retained the
+intended state while these nonzero samples were present.
+
+The transcript is retained in:
+
+```text
+out/playback-evidence/20260727_r72_in_tone_status/telnet.txt
+```
+
+## 2026-07-27: R73 explicit AD/DA reset value
+
+ChromeOS Depthcharge and current Linux both explicitly write
+`AD_DA_MIXER = 0x8080` after reset. Local candidate
+`2026-07-27-r73-ad-da-reset-1` now does the same with a read-back check.
+The register-model test requires an actual write and passes under strict GCC
+warnings.
+
+R72 already reported `0x8080` on this boot, so the correction is preventive
+and is not presented as the explanation for the silent analog capture. R73
+has not been installed.
+
+## 2026-08-09: Focused R82 speaker pass
+
+One guarded firmware load and one five-second loud Media Kit tone were run on
+the exact installed R82 driver after more than four days of stable uptime.
+The tone completed 1,001 callbacks and 240,240 frames. During playback the
+driver reported a complete 960-byte nonzero period, active SSP2 TXD, the
+speaker route and class-D stage enabled, 537 hardware period interrupts, and
+zero underruns or unknown interrupts. The post-tone count reached 1,089.
+
+The synchronized room-microphone capture contained no coherent 440 Hz line.
+No current-boot panic, page fault, debugger entry, or Media Kit failure was
+present. The result agrees with the R78 through R82 evidence and leaves no
+source-backed software correction to apply. The next useful distinction is a
+known-good Linux speaker test or a powered-off physical inspection of the
+speaker connector, speaker assembly, SPKVDD rail, and SPOL/SPOR waveform.
+
+Evidence is retained under:
+
+```text
+out/playback-evidence/20260809_focused_speaker_pass1
+```
+
+/* end of audio_probe_notes.md */

@@ -13,28 +13,57 @@
 
         - attach to the ACPI-created I2C RT5650 codec node
         - verify the Realtek device ID through Haiku's I2C bus manager
-        - keep RT5650 register access isolated from Intel SST transport work
-        - provide explicit diagnostic SST firmware and IPC bring-up hooks
-        - publish a small diagnostic audio device while PCM support is built
+        - own the Intel SST firmware, IPC, interrupt, and PCM transport state
+        - expose the fixed Terra playback geometry through Haiku multi_audio
+        - poll RT5650 jack state and select headphones or internal speakers
+        - retain explicit diagnostic firmware and IPC bring-up hooks
 
     This file intentionally does NOT contain:
 
-        - SSP2 DMA or PCM ring-buffer management
-        - Haiku multi_audio buffer exchange
-        - speculative codec power/routing writes
+        - generic Intel SST support for machines other than Terra
+        - audio capture support
+        - codec interrupt handling or microphone capture
 */
 
 
 #include <ACPI.h>
 #include <KernelExport.h>
 #include <device_manager.h>
+#include <hmulti_audio.h>
 #include <i2c.h>
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "TerraRt5650Codec.h"
+#include "TerraSoundDiagnostic.h"
+#include "TerraSstLpe.h"
 #include "TerraSstRegisters.h"
+#include "TerraUserCopy.h"
+#include "TerraPcmAnalysis.h"
+#include "TerraFirmwareFile.h"
+
+
+/*
+    Team-aware area API
+
+    Device-manager callbacks need an explicit target team when sharing a
+    kernel DMA area with userland. Haiku exports these VM functions through
+    _KERNEL_, but the stock driver SDK's private vm/vm.h includes generated
+    architecture headers that are not installed. Keep the minimal exported
+    declarations here so this standalone driver remains buildable.
+
+    A mapping value of zero is Haiku's REGION_NO_PRIVATE_MAP. The clone must
+    share the DMA pages; a private copy would disconnect user samples from the
+    physical buffer consumed by SST.
+*/
+extern "C" area_id vm_clone_area(team_id team, const char* name,
+	void** address, uint32 addressSpec, uint32 protection, uint32 mapping,
+	area_id sourceArea, bool kernel);
+extern "C" status_t vm_delete_area(team_id team, area_id area, bool kernel);
+
+#define TERRA_VM_SHARED_MAPPING 0U
 
 
 #if defined(__GNUC__)
@@ -59,7 +88,7 @@
 #define DRIVER_NAME "terra_sound"
 #define DRIVER_MODULE_NAME "drivers/audio/terra_sound/driver_v1"
 #define DEVICE_MODULE_NAME "drivers/audio/terra_sound/device_v1"
-#define DEVICE_PATH_FORMAT "audio/terra_sound/%" B_PRIu32
+#define DEVICE_PATH_FORMAT "audio/hmulti/terra_sound/%" B_PRIu32
 
 
 /* ------------------------------------------------------------------------- */
@@ -80,17 +109,12 @@
 #define TERRASOUND_CODEC_HID "10EC5650"
 #define TERRASOUND_CODEC_ADDR 0x1a
 
-#define RT5645_VENDOR_ID 0xfd
-#define RT5645_VENDOR_ID1 0xfe
-#define RT5645_VENDOR_ID2 0xff
-#define RT5650_DEVICE_ID 0x6419
-
 #define TERRASOUND_LPE_MMIO_BASE 0x91000000U
 #define TERRASOUND_LPE_MMIO_LENGTH 0x00200000U
 #define TERRASOUND_LPE_SHIM_BASE 0x9131e000U
 #define TERRASOUND_LPE_SHIM_LENGTH 0x00001000U
 #define TERRASOUND_LPE_SRAM_BASE 0x20000000U
-#define TERRASOUND_LPE_SRAM_LENGTH 0x00100000U
+#define TERRASOUND_LPE_SRAM_LENGTH 0x00200000U
 #define TERRASOUND_LPE_FW_RESOURCE_INDEX 0xa8U
 #define TERRASOUND_TERRA_LPE_CODEC_CLOCK_NUM 0U
 #define TERRASOUND_TERRA_I2C_CONTROLLER 5U
@@ -106,11 +130,15 @@
 
 #define TERRASOUND_REGISTER_SNAPSHOT_WORDS 16
 
-#define TERRASOUND_EXPECTED_FW_SIZE 701694
-#define TERRA_SOUND_BUILD_TAG "2026-05-19-transport-stabilization-1"
-#define TERRA_KERNEL_BASE 0xffffffff80000000ULL
+#define TERRASOUND_EXPECTED_FW_SIZE TERRA_SST_FIRMWARE_SIZE
+#define TERRA_SOUND_BUILD_TAG \
+	"2026-09-12-r93-speaker-quarantine-1"
+#define TERRA_CODEC_JACK_POLL_INTERVAL_US 250000
+/* Haiku x86-64 kernel virtual base, not the kernel image load address. */
+#define TERRA_KERNEL_BASE 0xffffff0000000000ULL
 #define TERRA_SST_MMIO_WORD_BYTES 4U
 #define TERRA_SST_MMIO_WORD_MASK (TERRA_SST_MMIO_WORD_BYTES - 1U)
+#define TERRA_SST_MAX_FIRMWARE_BLOCKS 32U
 #define TERRA_SST_COPY_CHUNK_BYTES 4096U
 #define TERRA_SST_DDR_COPY_CHUNK_BYTES TERRA_SST_COPY_CHUNK_BYTES
 #define TERRA_SST_DDR_COPY_PAUSE_US 0
@@ -155,6 +183,15 @@
 #define TERRA_SST_COPY_FLAG_ALL \
 	(TERRA_SST_COPY_FLAG_IRAM | TERRA_SST_COPY_FLAG_DRAM \
 		| TERRA_SST_COPY_FLAG_DDR)
+#define TERRA_SST_COPY_FLAG_POST_BOOT \
+	(TERRA_SST_COPY_FLAG_CONFIGURE_SSP \
+		| TERRA_SST_COPY_FLAG_ROUTE_PLAYBACK \
+		| TERRA_SST_COPY_FLAG_ALLOC_STREAM \
+		| TERRA_SST_COPY_FLAG_START_STREAM)
+#define TERRA_SST_COPY_FLAG_SAFE_LOAD \
+	(TERRA_SST_COPY_FLAG_RESET_FIRST | TERRA_SST_COPY_FLAG_ALL \
+		| TERRA_SST_COPY_FLAG_LINUX_LOAD | TERRA_SST_COPY_FLAG_SAFE_IMAGE \
+		| TERRA_SST_COPY_FLAG_START_AFTER)
 #define TERRA_SST_COPY_FLAG_VALID \
 	(TERRA_SST_COPY_FLAG_ALL | TERRA_SST_COPY_FLAG_RESET_FIRST \
 		| TERRA_SST_COPY_FLAG_LINUX_LOAD \
@@ -169,13 +206,29 @@
 		| TERRA_SST_COPY_FLAG_CONFIGURE_SSP \
 		| TERRA_SST_COPY_FLAG_ROUTE_PLAYBACK)
 
-#define TERRA_SST_TEST_PCM_BUFFER_SIZE 24576
-#define TERRA_SST_TEST_PCM_PERIOD_SIZE 6144
-#define TERRA_SST_TEST_PCM_FRAME_BYTES 8
+#define TERRA_SST_TEST_PCM_SAMPLE_BYTES 2U
+#define TERRA_SST_TEST_PCM_CHANNELS 2U
+#define TERRA_SST_TEST_PCM_FRAME_BYTES \
+	(static_cast<size_t>(TERRA_SST_TEST_PCM_SAMPLE_BYTES) \
+		* TERRA_SST_TEST_PCM_CHANNELS)
+#define TERRA_SST_TEST_PCM_PERIOD_FRAMES 240U
+#define TERRA_SST_TEST_PCM_PERIOD_COUNT 4U
+#define TERRA_SST_TEST_PCM_PERIOD_SIZE \
+	(TERRA_SST_TEST_PCM_PERIOD_FRAMES * TERRA_SST_TEST_PCM_FRAME_BYTES)
+#define TERRA_SST_TEST_PCM_BUFFER_SIZE \
+	(TERRA_SST_TEST_PCM_PERIOD_SIZE * TERRA_SST_TEST_PCM_PERIOD_COUNT)
+#define TERRA_SST_TEST_PCM_AREA_SIZE \
+	((TERRA_SST_TEST_PCM_BUFFER_SIZE + static_cast<uint32>(B_PAGE_SIZE) - 1U) \
+		& ~(static_cast<uint32>(B_PAGE_SIZE) - 1U))
+#define TERRA_SST_PLAYBACK_PERIOD_US \
+	(TERRA_SST_TEST_PCM_PERIOD_FRAMES * 1000000LL \
+		/ TERRA_SST_TEST_SAMPLE_RATE)
+#define TERRA_SST_PLAYBACK_WAIT_US 2000000
+#define TERRA_SST_LEGACY_REPORT_SIZE 12288
 #define TERRA_SST_TEST_SAMPLE_RATE 48000
 #define TERRA_SST_TEST_TONE_HZ_X100 26163
-#define TERRA_SST_TEST_TONE_AMPLITUDE 0x00300000
-#define TERRA_SOUND_MIN_DEVICE_REPORT_SIZE 512
+#define TERRA_SST_TEST_TONE_AMPLITUDE 0x3000
+#define TERRA_SOUND_DEVICE_REPORT_SIZE 12288
 #define TERRA_SST_CODEC_PARAM_BYTES 24
 
 #define TERRA_SST_PLAN_STAGE_NONE 0
@@ -246,12 +299,49 @@ struct terra_sst_ddr_fault_window {
 	uint32 size;
 };
 
+
+/*
+    Parsed firmware copy entry
+
+    Linux parses the firmware once into an sst_memcpy_list, then resets the
+    DSP and consumes that already validated list. Terra follows the same
+    lifetime rule with a fixed-size array because fw_sst_22a8.bin has only
+    nineteen blocks. No firmware headers need to be reread after reset.
+*/
+struct terra_sst_firmware_plan_entry {
+	size_t sourceOffset;
+	uint32 moduleIndex;
+	uint32 blockIndex;
+	uint32 blockType;
+	uint32 ramOffset;
+	uint32 size;
+};
+
 struct terra_sst_ipc_dsp_header {
 	uint8 moduleIndexId;
 	uint8 pipeId;
 	uint16 moduleId;
 	uint16 commandId;
 	uint16 payloadLength;
+};
+
+struct terra_sst_fw_version {
+	uint8 build;
+	uint8 minor;
+	uint8 major;
+	uint8 type;
+};
+
+struct terra_sst_fw_build_info {
+	/* The Terra firmware's captured init message uses 12-byte strings. */
+	uint8 date[12];
+	uint8 time[12];
+};
+
+struct terra_sst_ipc_fw_init {
+	terra_sst_fw_version version;
+	terra_sst_fw_build_info buildInfo;
+	uint16 result;
 };
 
 struct terra_sst_address_info {
@@ -267,6 +357,36 @@ struct terra_sst_alloc_mrfld {
 	uint32 fragmentSize;
 	uint32 timestampAddress;
 	uint8 codecParams[TERRA_SST_CODEC_PARAM_BYTES];
+};
+
+struct terra_sst_alloc_stream_type_response {
+	uint8 codecType;
+	uint8 streamType;
+	uint8 operation;
+	uint8 protectedStream;
+	uint8 timeSlots;
+	uint8 reserved;
+	uint16 result;
+};
+
+struct terra_sst_timestamp {
+	uint64 ringBufferCounter;
+	uint64 hardwareCounter;
+	uint64 framesDecoded;
+	uint64 bytesDecoded;
+	uint64 bytesCopied;
+	uint32 samplingFrequency;
+	uint32 channelPeak[8];
+};
+
+struct terra_sst_ssp2_snapshot {
+	uint32 sscr0;
+	uint32 sscr1;
+	uint32 sssr;
+	uint32 sspsp;
+	uint32 sstsa;
+	uint32 ssrsa;
+	uint32 ssacd;
 };
 
 struct terra_sst_sba_header {
@@ -303,7 +423,67 @@ struct terra_sst_sba_set_swm {
 	terra_sst_swm_input_id input[1];
 };
 
+struct terra_sst_sba_set_media_path {
+	terra_sst_sba_header header;
+	uint16 switchState;
+};
+
+struct terra_sst_gain_cell {
+	uint16 locationId;
+	uint16 moduleId;
+	int16 left;
+	int16 right;
+	uint16 rampDuration;
+};
+
+struct terra_sst_set_gain {
+	terra_sst_sba_header header;
+	uint16 gainCellCount;
+	terra_sst_gain_cell cell[1];
+};
+
+struct terra_sst_ssp_slot_map {
+	terra_sst_sba_header header;
+	uint16 parameterId;
+	uint16 parameterLength;
+	uint16 sspIndex;
+	uint8 receiveSlotMap[8];
+	uint8 transmitSlotMap[8];
+};
+
 #pragma pack(pop)
+
+static_assert(sizeof(terra_sst_ipc_dsp_header) == 8,
+	"SST DSP command header layout changed");
+static_assert(sizeof(terra_sst_ipc_fw_init) == 30,
+	"Terra firmware-init payload layout changed");
+static_assert(sizeof(terra_sst_address_info) == 8,
+	"SST DMA address layout changed");
+static_assert(sizeof(terra_sst_alloc_mrfld) == 100,
+	"SST allocate-stream payload layout changed");
+static_assert(sizeof(terra_sst_alloc_stream_type_response) == 8,
+	"SST allocate-stream response layout changed");
+static_assert(sizeof(terra_sst_timestamp) == TERRA_SST_FW_TIMESTAMP_SIZE,
+	"SST timestamp stride changed");
+static_assert(TERRA_SST_TEST_PCM_PERIOD_SIZE == 960,
+	"Terra's 240-frame S16_LE period must occupy 960 bytes");
+static_assert(TERRA_SST_TEST_PCM_BUFFER_SIZE
+		% TERRA_SST_TEST_PCM_PERIOD_SIZE == 0,
+	"SST PCM ring buffer must contain complete periods");
+static_assert(TERRA_SST_TEST_PCM_AREA_SIZE == 4096,
+	"Terra PCM area must cover four periods in complete pages");
+static_assert(sizeof(terra_sst_sba_header) == 8,
+	"SST SBA command header layout changed");
+static_assert(sizeof(terra_sst_sba_hw_set_ssp) == 26,
+	"SST SSP command layout changed");
+static_assert(sizeof(terra_sst_sba_set_swm) == 20,
+	"SST software-mixer command layout changed");
+static_assert(sizeof(terra_sst_sba_set_media_path) == 10,
+	"SST media-path command layout changed");
+static_assert(sizeof(terra_sst_set_gain) == 20,
+	"SST gain command layout changed");
+static_assert(sizeof(terra_sst_ssp_slot_map) == 30,
+	"SST SSP slot-map command layout changed");
 
 
 /* ------------------------------------------------------------------------- */
@@ -312,14 +492,19 @@ struct terra_sst_sba_set_swm {
 
 struct terra_sound_device {
 	device_node* node;
-	i2c_device_interface* i2c;
-	i2c_device i2cCookie;
-	uint16 i2cAddress;
-	uint16 vendor;
-	uint16 vendor1;
-	uint16 deviceId;
+	terra_rt5650_codec codec;
+	sem_id codecSemaphore;
+	thread_id jackWorkerThread;
+	int32 jackWorkerStop;
+	uint32 jackPollCount;
+	status_t jackWorkerStatus;
 	uint32 openCount;
-	bool codecConfirmed;
+};
+
+/* Devfs calls free() after the last I/O reference to this open is released. */
+struct terra_sound_cookie {
+	terra_sound_device* device;
+	bool closed;
 };
 
 
@@ -328,6 +513,80 @@ struct terra_sound_device {
 /* ------------------------------------------------------------------------- */
 
 static device_manager_info* sDeviceManager;
+
+
+/*
+    Legacy devfs reads and writes share firmware, IPC, and stream state. A
+    kernel semaphore serializes those operations without depending on lock.h's
+    generated architecture configuration headers, which are absent from a
+    stock Haiku development package used for standalone driver builds.
+*/
+static sem_id sSstOperationSemaphore = -1;
+static bool sSstOperationLockInitialized;
+static bool sDeviceModuleRuntime;
+/*
+    Terra supports one codec. Attach/teardown publish this pointer under the
+    SST operation lock. Every DSP reset uses it to verify physical amplifier
+    shutdown under the codec lock before removing firmware-owned clocks.
+    The separate legacy loader has no codec binding and must refuse resets.
+*/
+static terra_sound_device* sResetCodecDevice;
+/* The operation semaphore protects the owner and each cookie's closed flag. */
+static terra_sound_cookie* sPlaybackOwner;
+
+/*
+    Playback interrupt state
+
+    The SHIM and receive mailbox mappings must remain valid for the complete
+    lifetime of the installed interrupt handler. The spinlock protects only
+    the small set of counters shared with buffer_exchange(); firmware loading
+    and command posting remain serialized by sSstOperationSemaphore.
+*/
+static volatile uint8* sSstInterruptShim;
+static volatile uint32* sSstInterruptMailbox;
+static int32 sSstInterruptLine = -1;
+static bool sSstInterruptInstalled;
+static sem_id sPlaybackReadySemaphore = -1;
+static spinlock sPlaybackLock = B_SPINLOCK_INITIALIZER;
+static int32 sPlaybackBufferCycle = -1;
+static bigtime_t sPlaybackRealTime;
+static bigtime_t sPlaybackFramesCount;
+static status_t sPlaybackFaultStatus = B_OK;
+static uint32 sPlaybackPeriodInterrupts;
+static uint32 sPlaybackUnderruns;
+static uint32 sPlaybackUnknownMessages;
+static uint32 sLastPlaybackInterruptMessage;
+static uint16 sLastPlaybackInterruptCommand;
+static uint8 sLastPlaybackInterruptPipe;
+static uint64 sLastPlaybackInterruptIpcd;
+static uint32 sPlaybackSoftwareExchanges;
+static uint32 sPlaybackHardwareExchanges;
+static uint32 sPlaybackFallbackExchanges;
+static status_t sLastPlaybackExchangeStatus = B_NO_INIT;
+/*
+    Media Kit clock priming
+
+    MultiAudioNode publishes a provisional time-source mapping before its
+    output thread enters B_MULTI_BUFFER_EXCHANGE. Starting the RT5650 and SST
+    pipeline can take long enough for a producer to schedule against that
+    provisional mapping. If the first returned timestamp arrives only after
+    setup, TimeComputer rebases performance time near zero and the already
+    scheduled producer event becomes implausibly far in the future.
+
+    The first exchange after B_MULTI_GET_BUFFERS is therefore always a normal
+    5 ms software-paced record. This gives MultiAudioNode a valid clock base
+    before any synchronous codec or DSP setup. The flag is protected by
+    sSstOperationSemaphore.
+*/
+static bool sPlaybackExchangePrimed;
+static uint32 sPlaybackNonzeroPeriods;
+static int32 sLastPlaybackReportedCycle = -1;
+static int32 sLastPlaybackInspectedCycle = -1;
+static uint32 sLastPlaybackNonzeroBytes;
+static uint32 sLastPlaybackChecksum;
+static terra_pcm_levels sLastPlaybackLevels;
+
+static void advance_software_playback_clock_locked(bigtime_t now);
 
 
 /* ------------------------------------------------------------------------- */
@@ -376,6 +635,10 @@ static uint64 sLastShimIsrd;
 static uint32 sLastShimIpcPolls;
 static status_t sLastMboxReceiveStatus = B_NO_INIT;
 static uint32 sLastMboxReceiveWords[8];
+static_assert(TERRA_SST_MBOX_RECV_OFFSET % sizeof(uint32) == 0,
+	"SST receive mailbox must begin on a word boundary");
+static const size_t kSstMailboxReceiveWordOffset
+	= TERRA_SST_MBOX_RECV_OFFSET / sizeof(uint32);
 static status_t sLastIpcAckStatus = B_NO_INIT;
 static uint64 sLastIpcAckIsrx;
 static uint64 sLastIpcAckIpcd;
@@ -401,14 +664,60 @@ static uint64 sLastHostIpcAckImrx;
 static uint64 sLastHostIpcPostAckIsrx;
 static uint64 sLastHostIpcPostAckIpcd;
 static area_id sStreamTestArea = B_ERROR;
+static area_id sStreamKernelArea = B_ERROR;
+static team_id sStreamUserTeam = -1;
+static void* sStreamUserBuffer;
 static void* sStreamTestBuffer;
+static bool sMultiAudioBuffersConfigured;
+static bool sStreamAllocated;
+static bool sStreamRunning;
+static bool sSstSspConfigured;
+static bool sSstPlaybackRouted;
+static bool sSstPipelineAttempted;
+static status_t sSstPipelineStatus = B_NO_INIT;
+/* Protected by sSstOperationSemaphore; file I/O runs only during buffer setup. */
+static bool sFirmwareAutoLoadAttempted;
+static status_t sFirmwareAutoLoadStatus = B_NO_INIT;
+static char sFirmwareAutoLoadPath[TERRA_FIRMWARE_PATH_CAPACITY];
+enum terra_sst_pipeline_stage {
+	TERRA_SST_PIPELINE_STAGE_NONE = 0,
+	TERRA_SST_PIPELINE_STAGE_CODEC,
+	TERRA_SST_PIPELINE_STAGE_SSP,
+	TERRA_SST_PIPELINE_STAGE_ROUTE,
+	TERRA_SST_PIPELINE_STAGE_ALLOCATE,
+	TERRA_SST_PIPELINE_STAGE_GAIN,
+	TERRA_SST_PIPELINE_STAGE_START,
+	TERRA_SST_PIPELINE_STAGE_INTERRUPT
+};
+static terra_sst_pipeline_stage sSstPipelineFailureStage
+	= TERRA_SST_PIPELINE_STAGE_NONE;
+static bigtime_t sSstPipelineSetupDuration;
 static uint32 sLastStreamBufferAddress;
 static uint32 sLastStreamBufferSize;
 static uint32 sLastStreamFragmentSize;
 static uint32 sLastStreamTimestampAddress;
 static uint32 sLastStreamAllocPayloadSize;
+static status_t sLastStreamAllocResponseStatus = B_NO_INIT;
+static uint16 sLastStreamAllocResponseResult = 0xffff;
 static status_t sLastStreamAreaStatus = B_NO_INIT;
 static status_t sLastStreamMapStatus = B_NO_INIT;
+static uint64 sLastStreamUserVirtual;
+static uint64 sLastStreamKernelVirtual;
+static team_id sLastStreamAreaTeam = -1;
+enum terra_multi_buffer_setup_stage {
+	TERRA_MULTI_BUFFER_STAGE_NONE = 0,
+	TERRA_MULTI_BUFFER_STAGE_COPY_REQUEST,
+	TERRA_MULTI_BUFFER_STAGE_COPY_ROWS,
+	TERRA_MULTI_BUFFER_STAGE_PREPARE_AREA,
+	TERRA_MULTI_BUFFER_STAGE_VALIDATE_ROW,
+	TERRA_MULTI_BUFFER_STAGE_COPY_DESCRIPTORS,
+	TERRA_MULTI_BUFFER_STAGE_COPY_RESPONSE,
+	TERRA_MULTI_BUFFER_STAGE_COMPLETE,
+	TERRA_MULTI_BUFFER_STAGE_FIRMWARE
+};
+static terra_multi_buffer_setup_stage sLastMultiBufferSetupStage
+	= TERRA_MULTI_BUFFER_STAGE_NONE;
+static status_t sLastMultiBufferSetupStatus = B_NO_INIT;
 static uint64 sLastFirmwareIramBytes;
 static uint64 sLastFirmwareDramBytes;
 static uint64 sLastFirmwareDdrBytes;
@@ -450,12 +759,14 @@ static uint64 sLastFirmwareMapVirtual;
 static uint64 sLastFirmwareMapSize;
 static uint64 sLastFirmwareWriteVirtual;
 static uint32 sLastFirmwareMapPageOffset;
-static area_id sSstIramArea = B_ERROR;
-static area_id sSstDramArea = B_ERROR;
-static area_id sSstDdrArea = B_ERROR;
-static volatile uint8* sSstIram;
-static volatile uint8* sSstDram;
-static volatile uint8* sSstDdr;
+/*
+    Firmware requests are serialized by sSstOperationSemaphore. The fixed plan
+    therefore has one writer and one consumer, and avoids a kernel allocation
+    between validation and the reset/copy transaction.
+*/
+static terra_sst_firmware_plan_entry
+	sFirmwareCopyPlan[TERRA_SST_MAX_FIRMWARE_BLOCKS];
+static uint32 sFirmwareCopyPlanCount;
 static uint8* sCachedFirmware;
 static size_t sCachedFirmwareSize;
 static status_t sLastFirmwareCacheStatus = B_NO_INIT;
@@ -464,12 +775,13 @@ static uint32 sSstRuntimeState = TERRA_SST_STATE_EMPTY;
 /*
     DDR fault windows
 
-    The Terra ACPI LPEA firmware resource reports a contiguous 1 MiB region,
-    but live
-    Haiku probes have shown that selected pages inside that resource can hang
-    or panic the kernel when mapped. Keep these ranges centralized so map-only
-    and write operations both reject known crash-class windows before calling
-    map_physical_memory().
+    Older selected-range experiments stopped near these DDR offsets. Their
+    failures were initially attributed to mapping, but a later KDL proved that
+    at least one supposed mapping fault was the owner's seqlock misuse.
+
+    Retain the ranges only for legacy non-Linux write experiments. They do not
+    restrict the ACPI owner's full lifetime mapping or the exact guarded R52
+    firmware transaction.
 */
 static const terra_sst_ddr_fault_window kDdrFaultWindows[] = {
 	{TERRA_SST_DDR_FAULT_WINDOW_START, TERRA_SST_DDR_FAULT_WINDOW_SIZE},
@@ -526,112 +838,33 @@ extern "C" const char** publish_devices(void);
 extern "C" device_hooks* find_device(const char* name);
 
 static const char* sLegacyDevices[] = {
-	"audio/terra_sound/0",
+	"audio/terra_sound/legacy",
 	NULL
 };
 
-
-/* ------------------------------------------------------------------------- */
-/* RT5650 register access                                                    */
-/* ------------------------------------------------------------------------- */
+/*
+    terra_sound_read() is serialized by sSstOperationSemaphore. Store its
+    report in driver memory instead of placing a 4 KiB array on a kernel
+    thread's limited stack.
+*/
+static char sDeviceReport[TERRA_SOUND_DEVICE_REPORT_SIZE];
 
 /*
-    RT5645/RT5650 register I/O
-
-    The Realtek codec uses 8-bit register addresses and 16-bit big-endian
-    register values. Haiku's I2C device interface accepts a command buffer
-    followed by a read or write data buffer, which maps directly to the
-    register-index-then-value transaction used by the Linux regmap driver.
+    legacy_read_locked() is serialized by sSstOperationSemaphore. Keeping its
+    large diagnostic report in driver storage avoids consuming 8 KiB or more
+    of a kernel thread's limited stack on every read.
 */
-
-static status_t
-rt5650_read(terra_sound_device* device, uint8 reg, uint16* value)
-{
-	uint8 buffer[2] = { 0, 0 };
-	status_t status;
-
-	if (device == NULL || device->i2c == NULL || value == NULL)
-		return B_BAD_VALUE;
-
-	status = device->i2c->exec_command(device->i2cCookie, I2C_OP_READ_STOP,
-		&reg, sizeof(reg), buffer, sizeof(buffer));
-	if (status != B_OK)
-		return status;
-
-	*value = static_cast<uint16>((static_cast<uint16>(buffer[0]) << 8)
-		| static_cast<uint16>(buffer[1]));
-	return B_OK;
-}
+static char sLegacyReport[TERRA_SST_LEGACY_REPORT_SIZE];
 
 
-static status_t TERRA_MAYBE_UNUSED
-// cppcheck-suppress unusedFunction
-rt5650_write(terra_sound_device* device, uint8 reg, uint16 value)
-{
-	uint8 buffer[2];
+/*
+    Read-only legacy diagnostic mapping
 
-	if (device == NULL || device->i2c == NULL)
-		return B_BAD_VALUE;
-
-	buffer[0] = static_cast<uint8>(value >> 8);
-	buffer[1] = static_cast<uint8>(value & 0xff);
-
-	return device->i2c->exec_command(device->i2cCookie, I2C_OP_WRITE_STOP,
-		&reg, sizeof(reg), buffer, sizeof(buffer));
-}
-
-
-static status_t
-rt5650_confirm(terra_sound_device* device)
-{
-	status_t status;
-
-	status = rt5650_read(device, RT5645_VENDOR_ID, &device->vendor);
-	if (status != B_OK)
-		return status;
-
-	status = rt5650_read(device, RT5645_VENDOR_ID1, &device->vendor1);
-	if (status != B_OK)
-		return status;
-
-	status = rt5650_read(device, RT5645_VENDOR_ID2, &device->deviceId);
-	if (status != B_OK)
-		return status;
-
-	device->codecConfirmed = device->vendor1 == 0x10ec
-		&& device->deviceId == RT5650_DEVICE_ID;
-
-	return device->codecConfirmed ? B_OK : B_ERROR;
-}
-
-
-static area_id
-map_volatile_physical_memory(const char* name, phys_addr_t physicalAddress,
-	size_t size, uint32 protection, volatile uint8** _address)
-{
-	void* address = NULL;
-	area_id area;
-
-	if (_address == NULL)
-		return B_BAD_VALUE;
-
-	area = map_physical_memory(name, physicalAddress, size,
-		B_ANY_KERNEL_ADDRESS, protection, &address);
-	if (area >= B_OK) {
-		if (reinterpret_cast<addr_t>(address) < TERRA_KERNEL_BASE) {
-			delete_area(area);
-			*_address = NULL;
-			return B_BAD_ADDRESS;
-		}
-		*_address = static_cast<volatile uint8*>(address);
-	} else {
-		*_address = NULL;
-	}
-
-	return area;
-}
-
-
+    Operational SST code obtains IRAM, DRAM, SHIM, mailbox, and DDR from the
+    ACPI owner's lifetime mappings. This helper remains only for the disabled
+    register-snapshot diagnostic, which maps a physical range for one bounded
+    read and then deletes it.
+*/
 static area_id
 map_volatile_physical_memory(const char* name, phys_addr_t physicalAddress,
 	size_t size, uint32 protection, volatile uint32** _address)
@@ -641,9 +874,14 @@ map_volatile_physical_memory(const char* name, phys_addr_t physicalAddress,
 
 	if (_address == NULL)
 		return B_BAD_VALUE;
+	*_address = NULL;
+	if (name == NULL || size == 0
+			|| size - 1 > ~physicalAddress) {
+		return B_BAD_VALUE;
+	}
 
 	area = map_physical_memory(name, physicalAddress, size,
-		B_ANY_KERNEL_ADDRESS, protection, &address);
+		B_ANY_KERNEL_BLOCK_ADDRESS | B_UNCACHED_MEMORY, protection, &address);
 	if (area >= B_OK) {
 		if (reinterpret_cast<addr_t>(address) < TERRA_KERNEL_BASE) {
 			delete_area(area);
@@ -651,11 +889,148 @@ map_volatile_physical_memory(const char* name, phys_addr_t physicalAddress,
 			return B_BAD_ADDRESS;
 		}
 		*_address = static_cast<volatile uint32*>(address);
-	} else {
-		*_address = NULL;
 	}
 
 	return area;
+}
+
+
+static status_t
+get_lpe_resource_physical_address(uint32 offset, size_t size,
+	bool firmwareResource, phys_addr_t* physicalAddress)
+{
+	terra_sst_lpe_resource_snapshot snapshot;
+	phys_addr_t base;
+	phys_size_t resourceSize;
+	status_t status;
+
+	if (physicalAddress == NULL || size == 0)
+		return B_BAD_VALUE;
+	*physicalAddress = 0;
+
+	status = terra_sst_lpe_get_resource_snapshot(&snapshot);
+	if (status != B_OK)
+		return status;
+	if (!snapshot.attached)
+		return B_NO_INIT;
+	if (snapshot.resourceStatus != B_OK)
+		return snapshot.resourceStatus;
+
+	if (firmwareResource) {
+		base = snapshot.firmwareBase;
+		resourceSize = snapshot.firmwareSize;
+	} else {
+		base = snapshot.lpeBase;
+		resourceSize = snapshot.lpeSize;
+	}
+
+	if (offset > resourceSize || size > resourceSize - offset)
+		return B_BAD_VALUE;
+
+	*physicalAddress = base + offset;
+	return B_OK;
+}
+
+
+static bool
+mapping_contains_range(uint32 mappingOffset, size_t mappingSize,
+	uint32 requestedOffset, size_t requestedSize, size_t* relativeOffset)
+{
+	size_t offset;
+
+	if (relativeOffset == NULL || requestedSize == 0
+			|| requestedOffset < mappingOffset) {
+		return false;
+	}
+
+	offset = static_cast<size_t>(requestedOffset - mappingOffset);
+	if (offset > mappingSize || requestedSize > mappingSize - offset)
+		return false;
+
+	*relativeOffset = offset;
+	return true;
+}
+
+
+static status_t
+get_lpe_resource_mapping(uint32 offset, size_t size,
+	volatile uint8** address)
+{
+	terra_sst_lpe_resource_snapshot snapshot;
+	volatile uint8* base;
+	size_t relativeOffset;
+	status_t status;
+
+	if (address == NULL || size == 0)
+		return B_BAD_VALUE;
+	*address = NULL;
+
+	status = terra_sst_lpe_get_resource_snapshot(&snapshot);
+	if (status != B_OK)
+		return status;
+	if (!snapshot.attached)
+		return B_NO_INIT;
+	if (snapshot.resourceStatus != B_OK)
+		return snapshot.resourceStatus;
+	if (snapshot.mappingStatus != B_OK)
+		return snapshot.mappingStatus;
+
+	base = NULL;
+	relativeOffset = 0;
+	if (mapping_contains_range(TERRA_SST_SSP2_OFFSET, snapshot.ssp2Size,
+			offset, size, &relativeOffset)) {
+		base = snapshot.ssp2;
+	} else if (mapping_contains_range(TERRA_SST_IRAM_OFFSET,
+			snapshot.iramSize,
+			offset, size, &relativeOffset)) {
+		base = snapshot.iram;
+	} else if (mapping_contains_range(TERRA_SST_DRAM_OFFSET,
+			snapshot.dramSize, offset, size, &relativeOffset)) {
+		base = snapshot.dram;
+	} else if (mapping_contains_range(TERRA_SST_SHIM_OFFSET,
+			snapshot.shimSize, offset, size, &relativeOffset)) {
+		base = snapshot.shim;
+	} else if (mapping_contains_range(TERRA_SST_MBOX_OFFSET,
+			snapshot.mailboxSize, offset, size, &relativeOffset)) {
+		base = snapshot.mailbox;
+	} else {
+		return B_BAD_VALUE;
+	}
+
+	if (base == NULL
+			|| reinterpret_cast<addr_t>(const_cast<uint8*>(base))
+				< TERRA_KERNEL_BASE) {
+		return B_BAD_ADDRESS;
+	}
+
+	*address = base + relativeOffset;
+	return B_OK;
+}
+
+
+static status_t
+get_lpe_resource_mapping(uint32 offset, size_t size,
+	volatile uint32** address)
+{
+	volatile uint8* byteAddress;
+	status_t status;
+
+	if (address == NULL)
+		return B_BAD_VALUE;
+	*address = NULL;
+
+	status = get_lpe_resource_mapping(offset, size, &byteAddress);
+	if (status != B_OK)
+		return status;
+	if ((reinterpret_cast<addr_t>(const_cast<uint8*>(byteAddress))
+			% sizeof(uint32)) != 0) {
+		return B_BAD_ADDRESS;
+	}
+
+	/* The alignment check above permits the byte mapping to hold a word. */
+	*address = static_cast<volatile uint32*>(
+		static_cast<volatile void*>(byteAddress)); // NOLINT(bugprone-casting-through-void)
+	return B_OK;
 }
 
 
@@ -663,7 +1038,7 @@ static volatile uint32*
 sst_mmio32(volatile uint8* base, uint32 offset)
 {
 	return static_cast<volatile uint32*>(
-		static_cast<volatile void*>(base + offset));
+		static_cast<volatile void*>(base + offset)); // NOLINT(bugprone-casting-through-void)
 }
 
 
@@ -671,7 +1046,7 @@ static volatile uint64*
 sst_mmio64(volatile uint8* base, uint32 offset)
 {
 	return static_cast<volatile uint64*>(
-		static_cast<volatile void*>(base + offset));
+		static_cast<volatile void*>(base + offset)); // NOLINT(bugprone-casting-through-void)
 }
 
 
@@ -682,13 +1057,132 @@ status_to_report_word(status_t status)
 }
 
 
+static const char*
+codec_output_route_name(uint8 route)
+{
+	switch (route) {
+		case TERRA_RT5650_OUTPUT_HEADPHONE:
+			return "headphone";
+		case TERRA_RT5650_OUTPUT_SPEAKER:
+			return "speaker";
+		default:
+			return "none";
+	}
+}
+
+
+/*
+    Codec serialization
+
+    Codec operations can include Linux-mandated analog settling delays as
+    long as 700 ms. They use a device-local semaphore rather than the SST
+    operation semaphore so the 5 ms multi_audio exchange loop can continue
+    feeding DMA while a jack is classified. Callers which need both locks
+    always acquire the SST lock first and the codec lock second. The jack
+    worker acquires only the codec lock, so no reverse dependency exists.
+*/
+static status_t
+confirm_codec_serialized(terra_sound_device* device)
+{
+	status_t status;
+
+	if (device == NULL || device->codecSemaphore < B_OK)
+		return B_NO_INIT;
+
+	status = acquire_sem(device->codecSemaphore);
+	if (status != B_OK)
+		return status;
+	status = terra_rt5650_confirm(&device->codec);
+	release_sem(device->codecSemaphore);
+	return status;
+}
+
+
+static status_t enable_playback_transport_clocks(void* cookie);
+static status_t configure_playback_transport_route(void* cookie);
+
+
+static status_t
+prepare_codec_playback_serialized(terra_sound_device* device)
+{
+	status_t status;
+
+	if (device == NULL || device->codecSemaphore < B_OK)
+		return B_NO_INIT;
+
+	status = acquire_sem(device->codecSemaphore);
+	if (status != B_OK)
+		return status;
+	const terra_rt5650_playback_hooks hooks = {
+		device, enable_playback_transport_clocks,
+		configure_playback_transport_route
+	};
+	status = terra_rt5650_prepare_playback(&device->codec, &hooks);
+	release_sem(device->codecSemaphore);
+	return status;
+}
+
+
+static status_t
+stop_codec_playback_serialized(terra_sound_device* device)
+{
+	status_t status;
+
+	if (device == NULL || device->codecSemaphore < B_OK)
+		return B_NO_INIT;
+
+	status = acquire_sem(device->codecSemaphore);
+	if (status != B_OK)
+		return status;
+	status = terra_rt5650_stop_playback(&device->codec);
+	release_sem(device->codecSemaphore);
+	return status;
+}
+
+
+static status_t
+run_codec_speaker_self_test_serialized(terra_sound_device* device)
+{
+	status_t status;
+
+	if (device == NULL || device->codecSemaphore < B_OK)
+		return B_NO_INIT;
+
+	status = acquire_sem(device->codecSemaphore);
+	if (status != B_OK)
+		return status;
+	status = terra_rt5650_run_speaker_self_test(&device->codec);
+	release_sem(device->codecSemaphore);
+	return status;
+}
+
+
+static status_t
+run_codec_speaker_mixer_bypass_test_serialized(terra_sound_device* device)
+{
+	status_t status;
+
+	if (device == NULL || device->codecSemaphore < B_OK)
+		return B_NO_INIT;
+
+	status = acquire_sem(device->codecSemaphore);
+	if (status != B_OK)
+		return status;
+	status = terra_rt5650_run_speaker_mixer_bypass_test(&device->codec);
+	release_sem(device->codecSemaphore);
+	return status;
+}
+
+
 static uint32
 read_uint32_le_padded(const uint8* bytes, size_t byteCount)
 {
 	uint32 value = 0;
 
-	if (bytes == NULL || reinterpret_cast<addr_t>(bytes) < B_PAGE_SIZE)
+	if (bytes == NULL
+			|| reinterpret_cast<addr_t>(bytes) < TERRA_KERNEL_BASE) {
 		return 0;
+	}
 
 	if (byteCount > 0)
 		value |= static_cast<uint32>(bytes[0]);
@@ -742,18 +1236,189 @@ write_mailbox_payload(volatile uint32* mailbox, uint32 byteOffset,
 /* ------------------------------------------------------------------------- */
 
 static status_t
+snapshot_sst_ssp2(terra_sst_ssp2_snapshot* snapshot)
+{
+	volatile uint8* base;
+	status_t status;
+
+	if (snapshot == NULL)
+		return B_BAD_VALUE;
+
+	memset(snapshot, 0, sizeof(*snapshot));
+	status = get_lpe_resource_mapping(TERRA_SST_SSP2_OFFSET,
+		TERRA_SST_SSP2_SIZE, &base);
+	if (status != B_OK)
+		return status;
+
+	/*
+	    Read only configuration and status registers. SSDR is deliberately
+	    absent because reading the FIFO data register could consume receive
+	    data. The owner keeps this mapping alive for the device lifetime, so
+	    reporting does not exercise Haiku's VM area teardown path.
+	*/
+	MemoryBarrier();
+	snapshot->sscr0 = *sst_mmio32(base, TERRA_SST_SSP_SSCR0);
+	snapshot->sscr1 = *sst_mmio32(base, TERRA_SST_SSP_SSCR1);
+	snapshot->sssr = *sst_mmio32(base, TERRA_SST_SSP_SSSR);
+	snapshot->sspsp = *sst_mmio32(base, TERRA_SST_SSP_SSPSP);
+	snapshot->sstsa = *sst_mmio32(base, TERRA_SST_SSP_SSTSA);
+	snapshot->ssrsa = *sst_mmio32(base, TERRA_SST_SSP_SSRSA);
+	snapshot->ssacd = *sst_mmio32(base, TERRA_SST_SSP_SSACD);
+	MemoryBarrier();
+
+	return B_OK;
+}
+
+
+static status_t
+snapshot_sst_timestamp(terra_sst_timestamp* timestamp)
+{
+	volatile uint32* source;
+	uint32 words[sizeof(terra_sst_timestamp) / sizeof(uint32)];
+	uint32 timestampOffset;
+	status_t status;
+
+	if (timestamp == NULL)
+		return B_BAD_VALUE;
+
+	memset(timestamp, 0, sizeof(*timestamp));
+	if (!sStreamAllocated || sLastStreamTimestampAddress
+			< TERRA_SST_MBOX_DSP_BASE) {
+		return B_NO_INIT;
+	}
+
+	timestampOffset = TERRA_SST_MBOX_OFFSET
+		+ (sLastStreamTimestampAddress - TERRA_SST_MBOX_DSP_BASE);
+	status = get_lpe_resource_mapping(timestampOffset, sizeof(*timestamp),
+		&source);
+	if (status != B_OK)
+		return status;
+
+	/*
+	    R52 defines hardware_counter as the bytes DMAed to the SSP. Reading
+	    the firmware-owned timestamp therefore distinguishes a working PCM
+	    ring from a working serial output without changing any SST state.
+
+	    The packed structure begins on a four-byte boundary, not an eight-byte
+	    boundary. Copy it through volatile 32-bit reads so the compiler does
+	    not emit an unaligned 64-bit MMIO access.
+	*/
+	MemoryBarrier();
+	for (uint32 index = 0;
+			index < sizeof(words) / sizeof(words[0]); index++) {
+		words[index] = source[index];
+	}
+	MemoryBarrier();
+	memcpy(timestamp, words, sizeof(*timestamp));
+
+	return B_OK;
+}
+
+
+static status_t
 build_report(terra_sound_device* device, char* buffer, size_t bufferSize)
 {
+	cpu_status interruptState;
+	terra_sst_timestamp firmwareTimestamp;
+	terra_sst_ssp2_snapshot ssp2Snapshot;
+	terra_rt5650_codec codecState;
+	terra_rt5650_register_snapshot codecSnapshot;
+	terra_rt5650_path_check speakerPathCheck = {};
+	status_t speakerPathStatus;
+	int32 playbackCycle;
+	bigtime_t playbackRealTime;
+	bigtime_t playbackFramesCount;
+	uint32 periodInterrupts;
+	uint32 underruns;
+	uint32 unknownMessages;
+	uint32 lastInterruptMessage;
+	uint16 lastInterruptCommand;
+	uint8 lastInterruptPipe;
+	uint64 lastInterruptIpcd;
+	uint32 softwareExchanges;
+	uint32 hardwareExchanges;
+	uint32 fallbackExchanges;
+	status_t lastExchangeStatus;
+	uint32 nonzeroPeriods;
+	int32 lastInspectedCycle;
+	uint32 lastNonzeroBytes;
+	uint32 lastChecksum;
+	terra_pcm_levels lastLevels;
+	thread_id jackWorkerThread;
+	uint32 jackPollCount;
+	status_t jackWorkerStatus;
+	status_t firmwareTimestampStatus;
+	status_t ssp2SnapshotStatus;
+	status_t codecSnapshotStatus;
 	int written;
 
 	if (device == NULL || buffer == NULL || bufferSize == 0)
 		return B_BAD_VALUE;
-	if (bufferSize < TERRA_SOUND_MIN_DEVICE_REPORT_SIZE)
+	if (bufferSize < TERRA_SOUND_DEVICE_REPORT_SIZE)
 		return B_BUFFER_OVERFLOW;
+
+	interruptState = disable_interrupts();
+	acquire_spinlock(&sPlaybackLock);
+	playbackCycle = sPlaybackBufferCycle;
+	playbackRealTime = sPlaybackRealTime;
+	playbackFramesCount = sPlaybackFramesCount;
+	periodInterrupts = sPlaybackPeriodInterrupts;
+	underruns = sPlaybackUnderruns;
+	unknownMessages = sPlaybackUnknownMessages;
+	lastInterruptMessage = sLastPlaybackInterruptMessage;
+	lastInterruptCommand = sLastPlaybackInterruptCommand;
+	lastInterruptPipe = sLastPlaybackInterruptPipe;
+	lastInterruptIpcd = sLastPlaybackInterruptIpcd;
+	softwareExchanges = sPlaybackSoftwareExchanges;
+	hardwareExchanges = sPlaybackHardwareExchanges;
+	fallbackExchanges = sPlaybackFallbackExchanges;
+	lastExchangeStatus = sLastPlaybackExchangeStatus;
+	nonzeroPeriods = sPlaybackNonzeroPeriods;
+	lastInspectedCycle = sLastPlaybackInspectedCycle;
+	lastNonzeroBytes = sLastPlaybackNonzeroBytes;
+	lastChecksum = sLastPlaybackChecksum;
+	lastLevels = sLastPlaybackLevels;
+	release_spinlock(&sPlaybackLock);
+	restore_interrupts(interruptState);
+
+	firmwareTimestampStatus = snapshot_sst_timestamp(&firmwareTimestamp);
+	ssp2SnapshotStatus = snapshot_sst_ssp2(&ssp2Snapshot);
+	memset(&codecState, 0, sizeof(codecState));
+	memset(&codecSnapshot, 0, sizeof(codecSnapshot));
+	/*
+	    A report is diagnostic and already holds the SST operation lock.
+	    Never wait behind the 700 ms combo-jack sequence here, because that
+	    would indirectly stop the Media Kit exchange loop. A later report
+	    will capture the completed transition.
+	*/
+	codecSnapshotStatus = acquire_sem_etc(device->codecSemaphore, 1,
+		B_RELATIVE_TIMEOUT, 0);
+	if (codecSnapshotStatus == B_OK) {
+		codecSnapshotStatus = terra_rt5650_snapshot(&device->codec,
+			&codecSnapshot);
+		codecState = device->codec;
+		jackWorkerThread = device->jackWorkerThread;
+		jackPollCount = device->jackPollCount;
+		jackWorkerStatus = device->jackWorkerStatus;
+		release_sem(device->codecSemaphore);
+	} else {
+		jackWorkerThread = -1;
+		jackPollCount = 0;
+		jackWorkerStatus = codecSnapshotStatus;
+		codecState.resetCheckStatus = codecSnapshotStatus;
+		codecState.lastSpeakerSelfTestRestoreStatus = codecSnapshotStatus;
+	}
+	speakerPathStatus = codecSnapshotStatus;
+	if (speakerPathStatus == B_OK) {
+		speakerPathStatus = codecState.outputRoute == TERRA_RT5650_OUTPUT_SPEAKER
+			? terra_rt5650_check_speaker_path(&codecSnapshot, &speakerPathCheck)
+			: B_NOT_ALLOWED;
+	}
 
 	written = snprintf(buffer, bufferSize,
 		"Terra sound driver\n"
 		"driver_build_tag: " TERRA_SOUND_BUILD_TAG "\n"
+		"speaker_safety: quarantined=yes diagnostics=disabled legacy_writes=disabled\n"
 		"codec: RT5650\n"
 		"hid: %s\n"
 		"i2c_address: 0x%02" B_PRIx16 "\n"
@@ -761,22 +1426,336 @@ build_report(terra_sound_device* device, char* buffer, size_t bufferSize)
 		"vendor_id1: 0x%04" B_PRIx16 "\n"
 		"vendor_id2: 0x%04" B_PRIx16 "\n"
 		"codec_confirmed: %s\n"
+		"codec_state: initialized=%s playback=%s last_status=0x%08"
+			B_PRIx32 " last_register=0x%02" B_PRIx8
+			" last_value=0x%04" B_PRIx16 " reset_recoveries=%"
+			B_PRIu32 "\n"
+		"codec_output: route=%s headphone_amp=%s speaker_amp=%s"
+			" headphone_limit_db=-13.5 speaker_limit_db=-6.0\n"
+		"codec_policy: automatic_jack_poll=yes poll_ms=250 codec_irq=no"
+			" worker=%s polls=%" B_PRIu32 " worker_status=0x%08"
+			B_PRIx32 "\n"
+		"codec_jack: known=%s present=%s detect_status=0x%08" B_PRIx32
+			" detect_value=0x%04" B_PRIx16 " transitions=%" B_PRIu32
+			" switch_status=0x%08" B_PRIx32 " prepare=%s"
+			" jack_type=%" B_PRIu8 " classification=%s\n"
+		"codec_playback_failure: stage=%" B_PRIu8 " status=0x%08"
+			B_PRIx32 " register=0x%02" B_PRIx8 " value=0x%04"
+			B_PRIx16 "\n"
+		"codec_shutdown: pending=%s status=0x%08" B_PRIx32
+			" register=0x%02" B_PRIx8 " value=0x%04" B_PRIx16 "\n"
+		"codec_reset_check: jd_mismatches=%" B_PRIu32 " status=0x%08"
+			B_PRIx32 " i2s1=0x%04"
+			B_PRIx16 " pll1=0x%04" B_PRIx16 " dig1=0x%04" B_PRIx16 "\n"
+		"codec_speaker_path: status=0x%08" B_PRIx32 " register=0x%02"
+			B_PRIx8 " mask=0x%04" B_PRIx16 " expected=0x%04" B_PRIx16
+			" actual=0x%04" B_PRIx16 " acoustic_output=unverified\n"
+		"codec_self_test_restore: status=0x%08" B_PRIx32 " register=0x%02"
+			B_PRIx8 " value=0x%04" B_PRIx16 "\n"
+		"codec_speaker_self_test: active=%s count=%" B_PRIu32 " mode=%s"
+			" status=0x%08" B_PRIx32 " failure_register=0x%02"
+			B_PRIx8 " failure_value=0x%04" B_PRIx16
+			" haptic1=0x%04" B_PRIx16 " haptic2=0x%04" B_PRIx16 "\n"
+		"codec_register_route: status=0x%08" B_PRIx32
+			" hp=0x%04" B_PRIx16 " spk=0x%04" B_PRIx16
+			" ad_da=0x%04" B_PRIx16
+			" sto_dac=0x%04" B_PRIx16 " a_dac=0x%04" B_PRIx16
+			" hpomixl=0x%04" B_PRIx16 " hpomixr=0x%04" B_PRIx16
+			" hpo=0x%04" B_PRIx16 " spkmixl=0x%04" B_PRIx16
+			" spkmixr=0x%04" B_PRIx16 " spo=0x%04" B_PRIx16
+			" clsd=0x%04" B_PRIx16 " clsd_out=0x%04"
+			B_PRIx16 " clsd_out1=0x%04" B_PRIx16 "\n"
+		"codec_register_digital: dac1=0x%04" B_PRIx16
+			" dac_ctrl=0x%04" B_PRIx16 " dmic1=0x%04" B_PRIx16
+			" tdm2=0x%04" B_PRIx16 " tdm3=0x%04" B_PRIx16
+			" hp_det=0x%04" B_PRIx16 " zcd1=0x%04" B_PRIx16
+			" zcd2=0x%04" B_PRIx16 " il_cmd3=0x%04" B_PRIx16 "\n"
+		"codec_register_power: dig1=0x%04" B_PRIx16
+			" dig2=0x%04" B_PRIx16 " anlg1=0x%04" B_PRIx16
+			" anlg2=0x%04" B_PRIx16 " mixer=0x%04" B_PRIx16
+			" vol=0x%04" B_PRIx16 "\n"
+		"codec_register_serial: i2s1=0x%04" B_PRIx16
+			" adda1=0x%04" B_PRIx16 " tdm1=0x%04" B_PRIx16
+			" tdm4=0x%04" B_PRIx16 " glb=0x%04" B_PRIx16
+			" pll1=0x%04" B_PRIx16 " pll2=0x%04" B_PRIx16
+			" asrc1=0x%04" B_PRIx16 " asrc2=0x%04" B_PRIx16
+			" asrc4=0x%04" B_PRIx16 "\n"
+		"codec_register_analog: depop1=0x%04" B_PRIx16
+			" depop2=0x%04" B_PRIx16 " depop3=0x%04" B_PRIx16
+			" cp=0x%04" B_PRIx16 " micbias=0x%04" B_PRIx16
+			" jd1=0x%04" B_PRIx16 " irq2=0x%04" B_PRIx16
+			" gpio1=0x%04" B_PRIx16 " eq2=0x%04" B_PRIx16
+			" gen1=0x%04" B_PRIx16
+			" gen3=0x%04" B_PRIx16 "\n"
+		"codec_register_private: patch3d=0x%04" B_PRIx16
+			" patch1c=0x%04" B_PRIx16 " patch20=0x%04" B_PRIx16
+			" patch21=0x%04" B_PRIx16 " patch23=0x%04" B_PRIx16
+			" patch3a=0x%04" B_PRIx16
+			" hp_dcc=0x%04" B_PRIx16 " hp_cal=0x%04" B_PRIx16
+			" hp_amp=0x%04" B_PRIx16 "\n"
 		"linux_card: chtrt5650\n"
 		"codec_dai: rt5645-aif1\n"
 		"cpu_dai: ssp2-port\n"
 		"backend_format: 48000 Hz stereo S24_LE, 4 slots, 24 bits\n"
-		"pcm_transport: pending Intel SST/LPE support\n",
+		"frontend_format: 48000 Hz stereo S16_LE\n"
+		"pcm_transport: Intel SST multi_audio playback\n"
+		"pcm_geometry: 4 buffers, 240 frames, 4 bytes per frame\n"
+		"multi_audio_buffer_setup: stage=%" B_PRIu32
+			" status=0x%08" B_PRIx32 " area_status=0x%08" B_PRIx32
+			" map_status=0x%08" B_PRIx32 " team=%" B_PRId32
+			" user=0x%016" B_PRIx64 " kernel=0x%016" B_PRIx64 "\n"
+		"sst_interrupt: installed=%s irq=%" B_PRId32 "\n"
+		"sst_firmware_autoload: attempted=%s status=0x%08" B_PRIx32
+			" path=%s\n"
+		"sst_pipeline: runtime=%" B_PRIu32 " buffers=%s ssp=%s route=%s"
+			" attempted=%s status=0x%08" B_PRIx32 " failure_stage=%"
+			B_PRIu32 " setup_us=%" B_PRId64 "\n"
+		"sst_stream: allocated=%s running=%s cycle=%" B_PRId32 "\n"
+		"sst_alloc_response: status=0x%08" B_PRIx32
+			" firmware_result=%" B_PRIu32 "\n"
+		"sst_clock: real_time=%" B_PRId64 " frames=%" B_PRId64 "\n"
+		"sst_interrupt_counts: period=%" B_PRIu32 " underrun=%" B_PRIu32
+			" unknown=%" B_PRIu32 "\n"
+		"sst_exchange: software=%" B_PRIu32 " hardware=%" B_PRIu32
+			" fallback=%" B_PRIu32 " last_status=0x%08" B_PRIx32 "\n"
+		"sst_buffer_data: nonzero_periods=%" B_PRIu32 " last_cycle=%"
+			B_PRId32 " nonzero_bytes=%" B_PRIu32 " checksum=0x%08"
+			B_PRIx32 "\n"
+		"sst_pcm_levels: frames=%" B_PRIu32 " peak_l=%" B_PRIu32
+			" peak_r=%" B_PRIu32 " mean_square_l=%" B_PRIu32
+			" mean_square_r=%" B_PRIu32 " mean_l=%" B_PRId32
+			" mean_r=%" B_PRId32 " nonzero_l=%" B_PRIu32
+			" nonzero_r=%" B_PRIu32 " full_scale_l=%" B_PRIu32
+			" full_scale_r=%" B_PRIu32 "\n"
+		"sst_firmware_timestamp: status=0x%08" B_PRIx32
+			" ring_bytes=%" B_PRIu64 " hardware_bytes=%" B_PRIu64
+			" frames_decoded=%" B_PRIu64 " bytes_decoded=%" B_PRIu64
+			" bytes_copied=%" B_PRIu64 " rate=%" B_PRIu32
+			" peak_l=0x%08" B_PRIx32 " peak_r=0x%08" B_PRIx32 "\n"
+		"sst_ssp2: status=0x%08" B_PRIx32
+			" sscr0=0x%08" B_PRIx32 " sscr1=0x%08" B_PRIx32
+			" sssr=0x%08" B_PRIx32 " sspsp=0x%08" B_PRIx32
+			" sstsa=0x%08" B_PRIx32 " ssrsa=0x%08" B_PRIx32
+			" ssacd=0x%08" B_PRIx32 "\n"
+		"sst_last_ipc: status=0x%08" B_PRIx32 " message=0x%02"
+			B_PRIx32 " task=%" B_PRIu32 " command=0x%02" B_PRIx32
+			" polls=%" B_PRIu32 "\n"
+		"sst_last_ipc_registers: ipcx=0x%016" B_PRIx64
+			" ipcd=0x%016" B_PRIx64 " mailbox=0x%08" B_PRIx32 "\n"
+		"sst_last_interrupt: ipcd=0x%016" B_PRIx64 " message=0x%02"
+			B_PRIx32 " command=0x%04" B_PRIx16 " pipe=0x%02"
+			B_PRIx8 "\n"
+		"firmware_copy: status=0x%08" B_PRIx32 " flags=0x%08"
+			B_PRIx32 " selected=%" B_PRIu32 " runtime=%" B_PRIu32 "\n"
+		"firmware_copy_block: module=%" B_PRIu32 " block=%" B_PRIu32
+			" type=%" B_PRIu32 " offset=0x%08" B_PRIx32
+			" size=%" B_PRIu32 "\n"
+		"firmware_copy_progress: target=%" B_PRIu32 " copied=%"
+			B_PRIu32 " physical=0x%016" B_PRIx64 "\n"
+		"firmware_map: status=0x%08" B_PRIx32 " phys=0x%016"
+			B_PRIx64 " virt=0x%016" B_PRIx64 " size=%" B_PRIu64
+			" page_offset=%" B_PRIu32 " write_virt=0x%016"
+			B_PRIx64 "\n"
+		"firmware_zero_fill: bytes=%" B_PRIu64 " written=%" B_PRIu64
+			" skipped=%" B_PRIu64 "\n"
+		"shim_reset: status=0x%08" B_PRIx32 " before=0x%016"
+			B_PRIx64 " asserted=0x%016" B_PRIx64 " released=0x%016"
+			B_PRIx64 "\n",
 		TERRASOUND_CODEC_HID,
-		device->i2cAddress,
-		device->vendor,
-		device->vendor1,
-		device->deviceId,
-		device->codecConfirmed ? "yes" : "no");
+		codecState.address,
+		codecState.vendor,
+		codecState.vendor1,
+		codecState.deviceId,
+		codecState.confirmed ? "yes" : "no",
+		codecState.initialized ? "yes" : "no",
+		codecState.playbackEnabled ? "yes" : "no",
+		static_cast<uint32>(codecState.lastStatus),
+		codecState.lastRegister, codecState.lastValue,
+		codecState.resetRecoveryCount,
+		codec_output_route_name(codecState.outputRoute),
+		codecState.shutdownPending ? "unknown"
+			: (codecState.headphoneAmpSequenceStarted ? "active" : "stopped"),
+		(codecState.shutdownPending || !codecState.speakerOffVerified) ? "unknown"
+			: (codecState.speakerAmpEnabled ? "active" : "stopped"),
+		jackWorkerThread >= B_OK ? "running" : "stopped",
+		jackPollCount, status_to_report_word(jackWorkerStatus),
+		codecState.jackPresentKnown ? "yes" : "no",
+		codecState.jackPresent ? "yes" : "no",
+		status_to_report_word(codecState.lastJackDetectStatus),
+		codecState.lastJackDetectValue,
+		codecState.outputSwitchCount,
+		status_to_report_word(codecState.lastOutputSwitchStatus),
+		codecState.comboJackPrepared ? "complete" : "pending",
+		codecState.comboJackType,
+		codecState.comboJackPrepared
+			? ((codecState.comboJackType == 1
+					|| codecState.comboJackType == 2)
+				? "headset" : "headphone")
+			: "unknown",
+		codecState.lastPlaybackFailureStage,
+		static_cast<uint32>(codecState.lastPlaybackFailureStatus),
+		codecState.lastPlaybackFailureRegister,
+		codecState.lastPlaybackFailureValue,
+		codecState.shutdownPending ? "yes" : "no",
+		status_to_report_word(codecState.lastShutdownStatus),
+		codecState.lastShutdownRegister, codecState.lastShutdownValue,
+		codecState.jackModeMismatchCount,
+		status_to_report_word(codecState.resetCheckStatus), codecState.resetCheckI2s1,
+		codecState.resetCheckPll1, codecState.resetCheckDigitalPower1,
+		status_to_report_word(speakerPathStatus), speakerPathCheck.reg,
+		speakerPathCheck.mask, speakerPathCheck.expected, speakerPathCheck.actual,
+		status_to_report_word(codecState.lastSpeakerSelfTestRestoreStatus),
+		codecState.lastSpeakerSelfTestRestoreRegister,
+		codecState.lastSpeakerSelfTestRestoreValue,
+		codecState.speakerSelfTestActive ? "yes" : "no",
+		codecState.speakerSelfTestCount,
+		codecState.lastSpeakerSelfTestBypassedMixer
+			? "mixer-bypass" : "normal",
+		status_to_report_word(codecState.lastSpeakerSelfTestStatus),
+		codecState.lastSpeakerSelfTestFailureRegister,
+		codecState.lastSpeakerSelfTestFailureValue,
+		codecState.lastSpeakerSelfTestHaptic1,
+		codecState.lastSpeakerSelfTestHaptic2,
+		status_to_report_word(codecSnapshotStatus),
+		codecSnapshot.headphoneVolume,
+		codecSnapshot.speakerVolume,
+		codecSnapshot.adDaMixer,
+		codecSnapshot.stereoDacMixer,
+		codecSnapshot.analogDacSource,
+		codecSnapshot.headphoneVolumeMixerLeft,
+		codecSnapshot.headphoneVolumeMixerRight,
+		codecSnapshot.headphoneOutputMixer,
+		codecSnapshot.speakerMixerLeft,
+		codecSnapshot.speakerMixerRight,
+		codecSnapshot.speakerOutputMixer,
+		codecSnapshot.speakerClassDRatio,
+		codecSnapshot.speakerClassDOutputControl,
+		codecSnapshot.speakerClassDOutputControl1,
+		codecSnapshot.dac1DigitalVolume,
+		codecSnapshot.dacControl,
+		codecSnapshot.dmicControl1,
+		codecSnapshot.tdmControl2,
+		codecSnapshot.tdmControl3,
+		codecSnapshot.headphoneCalibration,
+		codecSnapshot.softVolumeZeroCross1,
+		codecSnapshot.softVolumeZeroCross2,
+		codecSnapshot.inlineCommand3,
+		codecSnapshot.digitalPower1,
+		codecSnapshot.digitalPower2,
+		codecSnapshot.analogPower1,
+		codecSnapshot.analogPower2,
+		codecSnapshot.mixerPower,
+		codecSnapshot.volumePower,
+		codecSnapshot.i2s1,
+		codecSnapshot.addaClock1,
+		codecSnapshot.tdmControl1,
+		codecSnapshot.tdmControl4,
+		codecSnapshot.globalClock,
+		codecSnapshot.pllControl1,
+		codecSnapshot.pllControl2,
+		codecSnapshot.asrc1,
+		codecSnapshot.asrc2,
+		codecSnapshot.asrc4,
+		codecSnapshot.depopMode1,
+		codecSnapshot.depopMode2,
+		codecSnapshot.depopMode3,
+		codecSnapshot.chargePump,
+		codecSnapshot.micBias,
+		codecSnapshot.analogJackDetect1,
+		codecSnapshot.irqControl2,
+		codecSnapshot.gpioControl1,
+		codecSnapshot.equalizerControl2,
+		codecSnapshot.generalControl1,
+		codecSnapshot.generalControl3,
+		codecSnapshot.privatePatch3d,
+		codecSnapshot.privatePatch1c,
+		codecSnapshot.privatePatch20,
+		codecSnapshot.privatePatch21,
+		codecSnapshot.privatePatch23,
+		codecSnapshot.privatePatch3a,
+		codecSnapshot.privateHeadphoneDcc,
+		codecSnapshot.privateHeadphoneCalibration,
+		codecSnapshot.privateHeadphoneAmplifier,
+		static_cast<uint32>(sLastMultiBufferSetupStage),
+		static_cast<uint32>(sLastMultiBufferSetupStatus),
+		status_to_report_word(sLastStreamAreaStatus),
+		status_to_report_word(sLastStreamMapStatus),
+		sLastStreamAreaTeam, sLastStreamUserVirtual,
+		sLastStreamKernelVirtual,
+		sSstInterruptInstalled ? "yes" : "no", sSstInterruptLine,
+		sFirmwareAutoLoadAttempted ? "yes" : "no",
+		status_to_report_word(sFirmwareAutoLoadStatus), sFirmwareAutoLoadPath,
+		sSstRuntimeState,
+		sMultiAudioBuffersConfigured ? "yes" : "no",
+		sSstSspConfigured ? "yes" : "no",
+		sSstPlaybackRouted ? "yes" : "no",
+		sSstPipelineAttempted ? "yes" : "no",
+		static_cast<uint32>(sSstPipelineStatus),
+		static_cast<uint32>(sSstPipelineFailureStage),
+		sSstPipelineSetupDuration,
+		sStreamAllocated ? "yes" : "no",
+		sStreamRunning ? "yes" : "no", playbackCycle,
+		status_to_report_word(sLastStreamAllocResponseStatus),
+		static_cast<uint32>(sLastStreamAllocResponseResult),
+		playbackRealTime, playbackFramesCount,
+		periodInterrupts, underruns, unknownMessages,
+		softwareExchanges, hardwareExchanges, fallbackExchanges,
+		static_cast<uint32>(lastExchangeStatus),
+		nonzeroPeriods, lastInspectedCycle, lastNonzeroBytes, lastChecksum,
+		lastLevels.frames, lastLevels.channel[0].peak,
+		lastLevels.channel[1].peak, lastLevels.channel[0].meanSquare,
+		lastLevels.channel[1].meanSquare, lastLevels.channel[0].mean,
+		lastLevels.channel[1].mean, lastLevels.channel[0].nonzeroSamples,
+		lastLevels.channel[1].nonzeroSamples,
+		lastLevels.channel[0].fullScaleSamples,
+		lastLevels.channel[1].fullScaleSamples,
+		status_to_report_word(firmwareTimestampStatus),
+		firmwareTimestamp.ringBufferCounter,
+		firmwareTimestamp.hardwareCounter,
+		firmwareTimestamp.framesDecoded,
+		firmwareTimestamp.bytesDecoded,
+		firmwareTimestamp.bytesCopied,
+		firmwareTimestamp.samplingFrequency,
+		firmwareTimestamp.channelPeak[0],
+		firmwareTimestamp.channelPeak[1],
+		status_to_report_word(ssp2SnapshotStatus),
+		ssp2Snapshot.sscr0, ssp2Snapshot.sscr1, ssp2Snapshot.sssr,
+		ssp2Snapshot.sspsp, ssp2Snapshot.sstsa, ssp2Snapshot.ssrsa,
+		ssp2Snapshot.ssacd,
+		static_cast<uint32>(sLastHostIpcStatus),
+		sLastHostIpcMessage, sLastHostIpcTask, sLastHostIpcCommand,
+		sLastHostIpcPolls, sLastHostIpcIpcxPosted, sLastHostIpcIpcd,
+		static_cast<uint32>(sLastHostIpcMboxStatus),
+		lastInterruptIpcd, lastInterruptMessage, lastInterruptCommand,
+		lastInterruptPipe,
+		status_to_report_word(sLastFirmwareCopyStatus),
+		sLastFirmwareCopyFlags, sLastFirmwareSelectedBlock,
+		sSstRuntimeState,
+		sLastFirmwareModuleIndex, sLastFirmwareBlockIndex,
+		sLastFirmwareBlockType, sLastFirmwareBlockOffset,
+		sLastFirmwareBlockSize,
+		sLastFirmwareCopyProgressTarget, sLastFirmwareCopyProgress,
+		sLastFirmwareCopyPhysicalAddress,
+		status_to_report_word(sLastFirmwareMapStatus),
+		sLastFirmwareMapPhysical, sLastFirmwareMapVirtual,
+		sLastFirmwareMapSize, sLastFirmwareMapPageOffset,
+		sLastFirmwareWriteVirtual,
+		sLastFirmwareZeroFillBytes, sLastFirmwareZeroFillWrittenBytes,
+		sLastFirmwareZeroFillSkippedBytes,
+		status_to_report_word(sLastShimResetStatus),
+		sLastShimCsrBeforeReset, sLastShimCsrAsserted,
+		sLastShimCsrReleased);
 
 	if (written < 0 || static_cast<size_t>(written) >= bufferSize)
 		return B_BUFFER_OVERFLOW;
 
-	return B_OK;
+	/*
+	    The multi_audio node is the production control and diagnostic endpoint.
+	    Include the resource owner's stored ACPI snapshot here so deployment
+	    verification never has to load a second legacy copy of this driver.
+	    The owner report does not touch SST MMIO.
+	*/
+	return terra_sst_lpe_append_report(buffer, bufferSize);
 }
 
 
@@ -859,16 +1838,16 @@ read_firmware_uint32_le(const uint8* firmware, size_t firmwareSize,
 	}
 
 	firmwareAddress = reinterpret_cast<addr_t>(firmware);
-	if (firmwareAddress < B_PAGE_SIZE)
+	if (firmwareAddress < TERRA_KERNEL_BASE)
 		return B_BAD_ADDRESS;
 
 	if (offset > ~firmwareAddress)
 		return B_BAD_ADDRESS;
 
-	source = firmware + offset;
-	sourceAddress = reinterpret_cast<addr_t>(source);
-	if (sourceAddress < B_PAGE_SIZE || sourceAddress < firmwareAddress)
+	sourceAddress = firmwareAddress + offset;
+	if (sourceAddress < TERRA_KERNEL_BASE || sourceAddress < firmwareAddress)
 		return B_BAD_ADDRESS;
+	source = reinterpret_cast<const uint8*>(sourceAddress);
 
 	*value = static_cast<uint32>(source[0])
 		| (static_cast<uint32>(source[1]) << 8)
@@ -909,15 +1888,31 @@ static status_t
 firmware_range_is_all_zero(const uint8* firmware, size_t firmwareSize,
 	size_t sourceOffset, uint32 size, bool* allZero)
 {
+	addr_t firmwareAddress;
+	addr_t sourceAddress;
+	const uint8* source;
+
 	if (firmware == NULL || allZero == NULL)
 		return B_BAD_VALUE;
 
 	*allZero = false;
 	if (size > firmwareSize || sourceOffset > firmwareSize - size)
 		return B_BAD_VALUE;
+	firmwareAddress = reinterpret_cast<addr_t>(firmware);
+	if (firmwareAddress < TERRA_KERNEL_BASE
+			|| sourceOffset > ~firmwareAddress) {
+		return B_BAD_ADDRESS;
+	}
+
+	sourceAddress = firmwareAddress + sourceOffset;
+	if (sourceAddress < firmwareAddress
+			|| static_cast<size_t>(size) > ~sourceAddress) {
+		return B_BAD_ADDRESS;
+	}
+	source = reinterpret_cast<const uint8*>(sourceAddress);
 
 	for (size_t index = 0; index < static_cast<size_t>(size); index++) {
-		if (firmware[sourceOffset + index] != 0)
+		if (source[index] != 0)
 			return B_OK;
 	}
 
@@ -980,9 +1975,9 @@ get_firmware_zero_fill_write_size(const uint8* firmware, size_t firmwareSize,
 
 	    Combined all-DRAM copying later lost contact even though block 16 and
 	    the block 17 safe prefix each survived alone. Keep zero-fill prefix
-	    writes explicit: selected block 17 may write the known-good prefix, but
-	    all-block requests skip zero-fill and report the skipped range.
-	    DDR zero-fill is still skip-only until we have an equivalent safe range.
+	    writes explicit in the legacy selected-block diagnostics. This
+	    classifier is intentionally excluded from Linux mode because Linux
+	    writes every complete firmware dword without inspecting its contents.
 	*/
 	status = firmware_range_is_all_zero(firmware, firmwareSize, sourceOffset,
 		size, &allZero);
@@ -1015,29 +2010,58 @@ static status_t
 get_firmware_block_memory(uint32 blockType, phys_addr_t* base, uint32* limit,
 	const char** name)
 {
+	terra_sst_lpe_resource_snapshot snapshot;
+	status_t status;
+
 	if (base == NULL || limit == NULL || name == NULL)
 		return B_BAD_VALUE;
+	*base = 0;
+	*limit = 0;
+	*name = NULL;
+
+	status = terra_sst_lpe_get_resource_snapshot(&snapshot);
+	if (status != B_OK)
+		return status;
+	if (!snapshot.attached)
+		return B_NO_INIT;
+	if (snapshot.resourceStatus != B_OK)
+		return snapshot.resourceStatus;
 
 	switch (blockType) {
 		case TERRA_SST_RAM_IRAM:
-			*base = TERRA_SST_LPE_HOST_BASE + TERRA_SST_IRAM_OFFSET;
+			if (TERRA_SST_IRAM_OFFSET > snapshot.lpeSize
+					|| TERRA_SST_IRAM_SIZE
+						> snapshot.lpeSize - TERRA_SST_IRAM_OFFSET) {
+				return B_BAD_DATA;
+			}
+			*base = snapshot.lpeBase + TERRA_SST_IRAM_OFFSET;
 			*limit = TERRA_SST_IRAM_SIZE;
 			*name = "terra_sst_iram_copy";
 			return B_OK;
 
 		case TERRA_SST_RAM_DRAM:
-			*base = TERRA_SST_LPE_HOST_BASE + TERRA_SST_DRAM_OFFSET;
+			if (TERRA_SST_DRAM_OFFSET > snapshot.lpeSize
+					|| TERRA_SST_DRAM_SIZE
+						> snapshot.lpeSize - TERRA_SST_DRAM_OFFSET) {
+				return B_BAD_DATA;
+			}
+			*base = snapshot.lpeBase + TERRA_SST_DRAM_OFFSET;
 			*limit = TERRA_SST_DRAM_SIZE;
 			*name = "terra_sst_dram_copy";
 			return B_OK;
 
 		case TERRA_SST_RAM_DDR:
-			*base = TERRA_SST_DDR_HOST_BASE;
-			*limit = TERRA_SST_DDR_HOST_SIZE;
+			if (snapshot.firmwareSize == 0
+					|| snapshot.firmwareSize > 0xffffffffU) {
+				return B_BAD_DATA;
+			}
+			*base = snapshot.firmwareBase;
+			*limit = static_cast<uint32>(snapshot.firmwareSize);
 			*name = "terra_sst_ddr_copy";
 			return B_OK;
 
 		case TERRA_SST_RAM_CUSTOM_INFO:
+			*name = "terra_sst_custom_info";
 			return B_OK;
 
 		default:
@@ -1046,94 +2070,63 @@ get_firmware_block_memory(uint32 blockType, phys_addr_t* base, uint32* limit,
 }
 
 
-static void
-unmap_sst_firmware_memory(void)
+static status_t
+get_firmware_block_mapping(uint32 blockType, volatile uint8** mappedBase,
+	size_t* mappedSize)
 {
-	if (sSstDdrArea >= B_OK) {
-		delete_area(sSstDdrArea);
-		sSstDdrArea = B_ERROR;
-		sSstDdr = NULL;
-	}
-
-	if (sSstDramArea >= B_OK) {
-		delete_area(sSstDramArea);
-		sSstDramArea = B_ERROR;
-		sSstDram = NULL;
-	}
-
-	if (sSstIramArea >= B_OK) {
-		delete_area(sSstIramArea);
-		sSstIramArea = B_ERROR;
-		sSstIram = NULL;
-	}
-}
-
-
-static status_t TERRA_MAYBE_UNUSED
-ensure_sst_firmware_memory_mapped(void)
-{
+	terra_sst_lpe_resource_snapshot snapshot;
 	status_t status;
 
+	if (mappedBase == NULL || mappedSize == NULL)
+		return B_BAD_VALUE;
+	*mappedBase = NULL;
+	*mappedSize = 0;
+
+	status = terra_sst_lpe_get_resource_snapshot(&snapshot);
+	if (status != B_OK)
+		return status;
+	if (!snapshot.attached)
+		return B_NO_INIT;
+	if (snapshot.resourceStatus != B_OK)
+		return snapshot.resourceStatus;
+	if (snapshot.mappingStatus != B_OK)
+		return snapshot.mappingStatus;
+
 	/*
-	    Linux maps the SST IRAM, DRAM, and DDR resources once during ACPI
-	    probe and then copies firmware through those stable __iomem pointers.
-	    The diagnostic Terra loader used to map and unmap physical windows for
-	    each request. That made bring-up convenient, but it is not the Linux
-	    shape and it repeatedly exposed DDR page faults. Keep the persistent
-	    mapping behind explicit firmware-load operations for now.
+	    Linux's SST ACPI owner maps IRAM, DRAM, and DDR once during probe.
+	    Its firmware plan then stores ctx->{iram,dram,ddr} + ram_offset.
+	    The Haiku owner exposes the same stable mapping lifetime here. The
+	    sound driver must not create or delete a VM area per firmware block.
 	*/
-	if (sSstIramArea < B_OK) {
-		status = map_volatile_physical_memory("terra_sst_iram_resource",
-			TERRA_SST_LPE_HOST_BASE + TERRA_SST_IRAM_OFFSET,
-			TERRA_SST_IRAM_SIZE, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA,
-			&sSstIram);
-		if (status < B_OK)
-			return status;
+	switch (blockType) {
+		case TERRA_SST_RAM_IRAM:
+			*mappedBase = snapshot.iram;
+			*mappedSize = snapshot.iramSize;
+			break;
 
-		sSstIramArea = status;
+		case TERRA_SST_RAM_DRAM:
+			*mappedBase = snapshot.dram;
+			*mappedSize = snapshot.dramSize;
+			break;
+
+		case TERRA_SST_RAM_DDR:
+			*mappedBase = snapshot.ddr;
+			*mappedSize = snapshot.ddrSize;
+			break;
+
+		default:
+			return B_BAD_VALUE;
 	}
 
-	if (sSstDramArea < B_OK) {
-		status = map_volatile_physical_memory("terra_sst_dram_resource",
-			TERRA_SST_LPE_HOST_BASE + TERRA_SST_DRAM_OFFSET,
-			TERRA_SST_DRAM_SIZE, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA,
-			&sSstDram);
-		if (status < B_OK)
-			return status;
-
-		sSstDramArea = status;
-	}
-
-	if (sSstDdrArea < B_OK) {
-		status = map_volatile_physical_memory("terra_sst_ddr_resource",
-			TERRA_SST_DDR_HOST_BASE, TERRA_SST_DDR_HOST_SIZE,
-			B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &sSstDdr);
-		if (status < B_OK)
-			return status;
-
-		sSstDdrArea = status;
+	if (*mappedBase == NULL || *mappedSize < sizeof(uint32)
+			|| reinterpret_cast<addr_t>(
+				const_cast<uint8*>(*mappedBase)) < TERRA_KERNEL_BASE) {
+		*mappedBase = NULL;
+		*mappedSize = 0;
+		return B_BAD_ADDRESS;
 	}
 
 	return B_OK;
-}
-
-
-static volatile uint8*
-firmware_resource_base_for_type(uint32 blockType)
-{
-	switch (blockType) {
-		case TERRA_SST_RAM_IRAM:
-			return sSstIram;
-
-		case TERRA_SST_RAM_DRAM:
-			return sSstDram;
-
-		case TERRA_SST_RAM_DDR:
-			return sSstDdr;
-
-		default:
-			return NULL;
-	}
 }
 
 
@@ -1415,6 +2408,18 @@ validate_firmware_mapping(volatile uint8* mappedBase, size_t mappedSize,
 
 
 static void
+complete_firmware_mmio_writes(void)
+{
+	/*
+	    Make earlier device writes visible before reporting completion or a
+	    guarded error. The ACPI owner retains the mapping itself for its whole
+	    lifetime, matching Linux's devm_ioremap() resource ownership.
+	*/
+	MemoryBarrier();
+}
+
+
+static void
 free_cached_firmware(void)
 {
 	free(sCachedFirmware);
@@ -1491,6 +2496,8 @@ build_sst_firmware_copy_plan(const uint8* firmware, size_t firmwareSize,
 	sLastFirmwarePlanBlockType = 0xffffffff;
 	sLastFirmwarePlanBlockSize = 0;
 	sLastFirmwarePlanBlockOffset = 0xffffffff;
+	sFirmwareCopyPlanCount = 0;
+	memset(sFirmwareCopyPlan, 0, sizeof(sFirmwareCopyPlan));
 
 	if (firmwareSize != TERRASOUND_EXPECTED_FW_SIZE)
 		return B_BAD_VALUE;
@@ -1607,6 +2614,19 @@ build_sst_firmware_copy_plan(const uint8* firmware, size_t firmwareSize,
 			}
 			payloadEnd = payloadStart + blockSize;
 
+			if (sFirmwareCopyPlanCount >= TERRA_SST_MAX_FIRMWARE_BLOCKS)
+				return B_BUFFER_OVERFLOW;
+
+			terra_sst_firmware_plan_entry* planEntry
+				= &sFirmwareCopyPlan[sFirmwareCopyPlanCount];
+			planEntry->sourceOffset = payloadStart;
+			planEntry->moduleIndex = moduleIndex;
+			planEntry->blockIndex = blockIndex;
+			planEntry->blockType = blockType;
+			planEntry->ramOffset = blockRamOffset;
+			planEntry->size = blockSize;
+			sFirmwareCopyPlanCount++;
+
 			sLastFirmwarePlanBlocks++;
 			selected = selectedBlock == 0xffffffff
 				|| (safeImage && blockIndex <= selectedBlock)
@@ -1664,12 +2684,9 @@ copy_firmware_block(const uint8* firmware, size_t firmwareSize,
 {
 	phys_addr_t base;
 	phys_addr_t physicalAddress;
-	phys_addr_t mappedPhysicalAddress;
-	phys_addr_t physicalPageOffset;
 	uint32 accessSize;
 	uint32 limit;
 	const char* name;
-	area_id area;
 	volatile uint8* mappedBase;
 	size_t pageOffset;
 	size_t mappedSize;
@@ -1678,14 +2695,16 @@ copy_firmware_block(const uint8* firmware, size_t firmwareSize,
 	status_t status;
 	bool ddrCopy;
 	bool linuxLoad;
-	bool persistentMapping;
 	bool zeroFill;
+	addr_t firmwareAddress;
 
 	if (firmware == NULL)
 		return B_BAD_VALUE;
+	firmwareAddress = reinterpret_cast<addr_t>(firmware);
+	if (firmwareAddress < TERRA_KERNEL_BASE)
+		return B_BAD_ADDRESS;
 
 	linuxLoad = (copyFlags & TERRA_SST_COPY_FLAG_LINUX_LOAD) != 0;
-	persistentMapping = false;
 
 	if (!should_copy_firmware_block(blockType, copyFlags))
 		return B_OK;
@@ -1695,13 +2714,13 @@ copy_firmware_block(const uint8* firmware, size_t firmwareSize,
 	if (status != B_OK)
 		return status;
 
+	if (byteOffset > static_cast<size_t>(-1) - sourceOffset)
+		return B_BAD_VALUE;
 	sourceOffset += byteOffset;
-	if (sourceOffset < byteOffset)
-		return B_BAD_VALUE;
 
-	ramOffset += byteOffset;
-	if (ramOffset < byteOffset)
+	if (byteOffset > 0xffffffffU - ramOffset)
 		return B_BAD_VALUE;
+	ramOffset += byteOffset;
 
 	size -= byteOffset;
 	if (byteLimit != 0xffffffff && byteLimit < size)
@@ -1733,7 +2752,8 @@ copy_firmware_block(const uint8* firmware, size_t firmwareSize,
 	}
 
 	zeroFill = false;
-	if (!linuxLoad && (copyFlags & TERRA_SST_COPY_FLAG_MAP_ONLY) == 0) {
+	if (!linuxLoad
+			&& (copyFlags & TERRA_SST_COPY_FLAG_MAP_ONLY) == 0) {
 		uint32 zeroFillWriteSize;
 
 		status = get_firmware_zero_fill_write_size(firmware, firmwareSize,
@@ -1830,7 +2850,8 @@ copy_firmware_block(const uint8* firmware, size_t firmwareSize,
 			return status;
 	}
 
-	if (!linuxLoad && (copyFlags & TERRA_SST_COPY_FLAG_MAP_ONLY) == 0) {
+	if (!linuxLoad
+			&& (copyFlags & TERRA_SST_COPY_FLAG_MAP_ONLY) == 0) {
 		status = validate_firmware_write_window(size);
 		if (status != B_OK)
 			return status;
@@ -1850,75 +2871,43 @@ copy_firmware_block(const uint8* firmware, size_t firmwareSize,
 	    behavior with explicit 32-bit stores instead of a generic memcpy(),
 	    because these targets are device memory, not ordinary RAM.
 
-	    The linux-load mode intentionally means "Linux firmware semantics",
-	    not "try every Linux implementation detail in a half-attached Haiku
-	    diagnostic driver". Linux maps resources during the 808622A8 ACPI
-	    probe, after the OS owns that device. Terra does not own the LPEA node
-	    yet, and the persistent raw-mapping experiment crashed the target.
+	    Linux mode means Linux firmware-copy semantics: table order and
+	    complete 32-bit firmware words only. The companion 808622A8 driver now
+	    owns the ACPI resources and supplies stable mapped memory views.
 
-	    Until this driver attaches to the LPE ACPI device directly, keep the
-	    proven Haiku-safe block mapping shape while preserving the Linux copy
-	    semantics: reset in the same request, table order, and complete
-	    32-bit firmware words only.
+	    An earlier persistent-mapping experiment ran before the driver owned
+	    the 808622A8 ACPI node. That was not equivalent to Linux. The current
+	    owner maps IRAM, DRAM, and DDR once during its successful ACPI attach,
+	    which gives this copy loop the same pointer lifetime as Linux's
+	    ctx->{iram,dram,ddr} fields.
 	*/
 	physicalAddress = base + ramOffset;
 	if (physicalAddress < base)
 		return B_BAD_VALUE;
 	sLastFirmwareCopyPhysicalAddress = static_cast<uint64>(physicalAddress);
 
-	physicalPageOffset = physicalAddress % B_PAGE_SIZE;
-	pageOffset = static_cast<size_t>(physicalPageOffset);
-	mappedPhysicalAddress = physicalAddress - physicalPageOffset;
-	mappedSize = pageOffset + static_cast<size_t>(accessSize);
-	if (mappedSize < pageOffset)
-		return B_BAD_VALUE;
-
-	if ((mappedSize % B_PAGE_SIZE) != 0) {
-		size_t extraBytes;
-		size_t roundedSize;
-
-		extraBytes = B_PAGE_SIZE - (mappedSize % B_PAGE_SIZE);
-		roundedSize = mappedSize + extraBytes;
-		if (roundedSize < mappedSize)
-			return B_BAD_VALUE;
-
-		mappedSize = roundedSize;
+	status = get_firmware_block_mapping(blockType, &mappedBase, &mappedSize);
+	if (status != B_OK) {
+		sLastFirmwareMapStatus = status;
+		return status;
 	}
 
-	if (persistentMapping) {
-		mappedBase = firmware_resource_base_for_type(blockType);
-		if (mappedBase == NULL)
-			return B_NO_INIT;
-
-		area = B_ERROR;
-		mappedPhysicalAddress = base;
-		pageOffset = static_cast<size_t>(ramOffset);
-		mappedSize = static_cast<size_t>(limit);
-		sLastFirmwareMapPhysical = static_cast<uint64>(mappedPhysicalAddress);
-		sLastFirmwareMapSize = static_cast<uint64>(mappedSize);
-		sLastFirmwareMapPageOffset = static_cast<uint32>(pageOffset);
-		sLastFirmwareMapVirtual = reinterpret_cast<addr_t>(
-			const_cast<uint8*>(mappedBase));
-	} else {
-		area = map_volatile_physical_memory(name, mappedPhysicalAddress,
-			mappedSize, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &mappedBase);
-		sLastFirmwareMapPhysical = static_cast<uint64>(mappedPhysicalAddress);
-		sLastFirmwareMapSize = static_cast<uint64>(mappedSize);
-		sLastFirmwareMapPageOffset = static_cast<uint32>(pageOffset);
-		if (area < B_OK) {
-			sLastFirmwareMapStatus = area;
-			return area;
-		}
-
-		sLastFirmwareMapVirtual = reinterpret_cast<addr_t>(
-			const_cast<uint8*>(mappedBase));
+	pageOffset = static_cast<size_t>(ramOffset);
+	if (pageOffset > mappedSize
+			|| static_cast<size_t>(accessSize) > mappedSize - pageOffset) {
+		sLastFirmwareMapStatus = B_BAD_ADDRESS;
+		return B_BAD_ADDRESS;
 	}
+
+	sLastFirmwareMapPhysical = static_cast<uint64>(base);
+	sLastFirmwareMapSize = static_cast<uint64>(mappedSize);
+	sLastFirmwareMapPageOffset = static_cast<uint32>(pageOffset);
+	sLastFirmwareMapVirtual = reinterpret_cast<addr_t>(
+		const_cast<uint8*>(mappedBase));
 
 	status = validate_firmware_mapping(mappedBase, mappedSize, pageOffset);
 	if (status != B_OK) {
 		sLastFirmwareMapStatus = status;
-		if (!persistentMapping)
-			delete_area(area);
 		return status;
 	}
 	sLastFirmwareMapStatus = B_OK;
@@ -1947,6 +2936,8 @@ copy_firmware_block(const uint8* firmware, size_t firmwareSize,
 			size_t mappedWriteOffset;
 			size_t sourceReadOffset;
 			const uint8* source;
+			addr_t sourceAddress;
+			volatile uint32* target;
 			uint32 value;
 
 			payloadBytes = chunkSize - chunkOffset;
@@ -1958,30 +2949,46 @@ copy_firmware_block(const uint8* firmware, size_t firmwareSize,
 			sLastFirmwareCopyPhysicalAddress =
 				physicalAddress + chunkOffset;
 
-			if (blockByteOffset > accessSize) {
+			if (payloadBytes > accessSize
+					|| blockByteOffset > accessSize - payloadBytes) {
 				sLastFirmwareMapStatus = B_BAD_ADDRESS;
-				if (!persistentMapping)
-					delete_area(area);
+				complete_firmware_mmio_writes();
 				return B_BAD_ADDRESS;
 			}
 
+			if (static_cast<size_t>(blockByteOffset) > mappedSize
+					|| pageOffset
+						> mappedSize
+							- static_cast<size_t>(blockByteOffset)) {
+				sLastFirmwareMapStatus = B_BAD_ADDRESS;
+				complete_firmware_mmio_writes();
+				return B_BAD_ADDRESS;
+			}
 			mappedWriteOffset = pageOffset + blockByteOffset;
 			if (mappedWriteOffset > mappedSize - sizeof(uint32)) {
 				sLastFirmwareMapStatus = B_BAD_ADDRESS;
-				if (!persistentMapping)
-					delete_area(area);
+				complete_firmware_mmio_writes();
 				return B_BAD_ADDRESS;
 			}
 
 			if ((mappedWriteOffset % sizeof(uint32)) != 0) {
 				sLastFirmwareMapStatus = B_BAD_ADDRESS;
-				if (!persistentMapping)
-					delete_area(area);
+				complete_firmware_mmio_writes();
 				return B_BAD_ADDRESS;
 			}
 
-			sLastFirmwareWriteVirtual = sLastFirmwareMapVirtual
-				+ mappedWriteOffset;
+			/*
+			    Linux forms the destination directly from its stable __iomem
+			    base plus the validated block offset. Do the same here. The
+			    former output-parameter helper was the top driver frame in the
+			    latest KDL and added no ownership guarantee.
+			*/
+			target = static_cast<volatile uint32*>(
+				// Alignment is checked above; retain the void bridge for GCC -Wcast-align.
+				static_cast<volatile void*>( // NOLINT(bugprone-casting-through-void)
+					mappedBase + mappedWriteOffset));
+			sLastFirmwareWriteVirtual = reinterpret_cast<addr_t>(
+				const_cast<uint32*>(target));
 
 			/*
 			    The complete block range was checked before the first hardware
@@ -1996,8 +3003,7 @@ copy_firmware_block(const uint8* firmware, size_t firmwareSize,
 			*/
 			if (payloadBytes != TERRA_SST_MMIO_WORD_BYTES) {
 				sLastFirmwareMapStatus = B_BAD_VALUE;
-				if (!persistentMapping)
-					delete_area(area);
+				complete_firmware_mmio_writes();
 				return B_BAD_VALUE;
 			}
 
@@ -2008,26 +3014,30 @@ copy_firmware_block(const uint8* firmware, size_t firmwareSize,
 					|| static_cast<size_t>(payloadBytes)
 						> firmwareSize - sourceReadOffset) {
 				sLastFirmwareMapStatus = B_BAD_VALUE;
-				if (!persistentMapping)
-					delete_area(area);
+				complete_firmware_mmio_writes();
 				return B_BAD_VALUE;
 			}
 
-			source = firmware + sourceReadOffset;
-			if (reinterpret_cast<addr_t>(source) < B_PAGE_SIZE) {
+			if (sourceReadOffset > ~firmwareAddress) {
 				sLastFirmwareMapStatus = B_BAD_ADDRESS;
-				if (!persistentMapping)
-					delete_area(area);
+				complete_firmware_mmio_writes();
 				return B_BAD_ADDRESS;
 			}
+			sourceAddress = firmwareAddress + sourceReadOffset;
+			if (sourceAddress < TERRA_KERNEL_BASE
+					|| sourceAddress < firmwareAddress) {
+				sLastFirmwareMapStatus = B_BAD_ADDRESS;
+				complete_firmware_mmio_writes();
+				return B_BAD_ADDRESS;
+			}
+			source = reinterpret_cast<const uint8*>(sourceAddress);
 
 			value = static_cast<uint32>(source[0])
 				| (static_cast<uint32>(source[1]) << 8)
 				| (static_cast<uint32>(source[2]) << 16)
 				| (static_cast<uint32>(source[3]) << 24);
 
-			*sst_mmio32(mappedBase,
-				static_cast<uint32>(mappedWriteOffset)) = value;
+			*target = value;
 			sLastFirmwareCopyProgress = blockByteOffset + payloadBytes;
 			sLastFirmwareCopyPhysicalAddress =
 				physicalAddress + chunkOffset + payloadBytes;
@@ -2039,11 +3049,8 @@ copy_firmware_block(const uint8* firmware, size_t firmwareSize,
 			snooze(TERRA_SST_DDR_COPY_PAUSE_US);
 	}
 
-	if (!persistentMapping)
-		delete_area(area);
+	complete_firmware_mmio_writes();
 
-	/* Ensure firmware writes are completed before potential DSP start. */
-	MemoryBarrier();
 	return B_OK;
 }
 
@@ -2051,17 +3058,23 @@ copy_firmware_block(const uint8* firmware, size_t firmwareSize,
 static status_t
 reset_sst_dsp_for_firmware_copy(void)
 {
-	area_id area;
 	volatile uint8* shim;
 	volatile uint64* csr;
+	status_t status;
 	uint64 value;
 
-	area = map_volatile_physical_memory("terra_sst_shim_reset",
-		TERRA_SST_LPE_HOST_BASE + TERRA_SST_SHIM_OFFSET,
-		TERRA_SST_SHIM_SIZE, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &shim);
-	if (area < B_OK) {
-		sLastShimResetStatus = area;
-		return area;
+	/* No MMIO, stall, or firmware clock change until analog shutdown succeeds. */
+	status = stop_codec_playback_serialized(sResetCodecDevice);
+	if (status != B_OK) {
+		sLastShimResetStatus = status;
+		return status;
+	}
+
+	status = get_lpe_resource_mapping(TERRA_SST_SHIM_OFFSET,
+		TERRA_SST_SHIM_SIZE, &shim);
+	if (status != B_OK) {
+		sLastShimResetStatus = status;
+		return status;
 	}
 
 	csr = sst_mmio64(shim, TERRA_SST_SHIM_CSR);
@@ -2081,6 +3094,8 @@ reset_sst_dsp_for_firmware_copy(void)
 	*/
 	value |= TERRA_SST_CSR_LPE_RESET | TERRA_SST_CSR_RESET_VECTOR
 		| TERRA_SST_CSR_RUNSTALL;
+	/* A failed readback cannot leave a reset DSP advertised as running. */
+	sSstRuntimeState = TERRA_SST_STATE_RESET;
 	*csr = value;
 	snooze(10);
 	sLastShimCsrAsserted = *csr;
@@ -2090,8 +3105,26 @@ reset_sst_dsp_for_firmware_copy(void)
 	snooze(10);
 	sLastShimCsrReleased = *csr;
 
-	delete_area(area);
+	if ((sLastShimCsrReleased & TERRA_SST_CSR_RUNSTALL) == 0
+			|| (sLastShimCsrReleased & TERRA_SST_CSR_LPE_RESET) != 0) {
+		sLastShimResetStatus = B_ERROR;
+		return B_ERROR;
+	}
 
+	/*
+	    A successfully stalled DSP can no longer fetch the diagnostic PCM
+	    buffer. Clear the software stream state here, after the hardware has
+	    reached that safe point. The area itself is retained and reused so an
+	    allocation retry can never free memory still visible to the DSP.
+	*/
+	sStreamAllocated = false;
+	sStreamRunning = false;
+	sSstSspConfigured = false;
+	sSstPlaybackRouted = false;
+	sSstPipelineAttempted = false;
+	sSstPipelineStatus = B_NO_INIT;
+	sSstPipelineFailureStage = TERRA_SST_PIPELINE_STAGE_NONE;
+	sSstPipelineSetupDuration = 0;
 	sLastShimResetStatus = B_OK;
 	dprintf(DRIVER_NAME ": SHIM reset before firmware copy: before=%"
 		B_PRIx64 " asserted=%" B_PRIx64 " released=%" B_PRIx64 "\n",
@@ -2105,31 +3138,35 @@ reset_sst_dsp_for_firmware_copy(void)
 static status_t
 write_sst_dccm_config(void)
 {
-	area_id area;
 	volatile uint8* dram;
 	volatile uint32* ddrBase;
 	volatile uint32* feature;
+	phys_addr_t firmwareBase;
+	status_t status;
 	uint32 featureValue;
 
-	area = map_volatile_physical_memory("terra_sst_dccm_config",
-		TERRA_SST_LPE_HOST_BASE + TERRA_SST_DRAM_OFFSET,
-		B_PAGE_SIZE, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &dram);
-	if (area < B_OK) {
-		sLastDccmConfigStatus = area;
-		return area;
+	status = get_lpe_resource_physical_address(0, 1, true, &firmwareBase);
+	if (status != B_OK || firmwareBase > 0xffffffffU) {
+		sLastDccmConfigStatus = status != B_OK ? status : B_BAD_DATA;
+		return sLastDccmConfigStatus;
+	}
+
+	status = get_lpe_resource_mapping(TERRA_SST_DRAM_OFFSET,
+		B_PAGE_SIZE, &dram);
+	if (status != B_OK) {
+		sLastDccmConfigStatus = status;
+		return status;
 	}
 
 	ddrBase = sst_mmio32(dram, TERRA_SST_DCCM_DDR_BASE_OFFSET);
 	feature = sst_mmio32(dram, TERRA_SST_DCCM_FEATURE_BASE_OFFSET);
 
-	*ddrBase = TERRA_SST_DDR_HOST_BASE;
+	*ddrBase = static_cast<uint32>(firmwareBase);
 	featureValue = 1 << TERRA_SST_DCCM_BSS_RESET_BIT;
 	*feature = featureValue;
 
 	sLastDccmDdrBase = *ddrBase;
 	sLastDccmFeature = *feature;
-
-	delete_area(area);
 
 	sLastDccmConfigStatus = B_OK;
 	return B_OK;
@@ -2164,6 +3201,150 @@ build_sst_ipc_header(uint32 ipcMessage, uint32 taskId, uint32 privateId,
 }
 
 
+static status_t
+sst_ipc_response_status(uint64 header, uint32 expectedMessageId)
+{
+	uint32 driverId = static_cast<uint32>(
+		(header >> TERRA_SST_IPC_DRV_ID_SHIFT) & 0x0f);
+	uint32 messageId = static_cast<uint32>(
+		(header >> TERRA_SST_IPC_MSG_ID_SHIFT) & 0xff);
+	uint32 result = static_cast<uint32>(
+		(header & TERRA_SST_IPC_RESULT_MASK) >> TERRA_SST_IPC_RESULT_SHIFT);
+
+	/*
+	    R52 wakes a blocked command only when both the private driver ID and
+	    IPC message ID match the request. Requiring the exact message ID here
+	    prevents a delayed SET_PARAMS reply from satisfying a later CMD wait,
+	    or the reverse.
+	*/
+	if (driverId != TERRA_SST_IPC_PRIVATE_ID_DIAGNOSTIC
+			|| messageId != expectedMessageId) {
+		return B_BAD_VALUE;
+	}
+
+	return result == 0 ? B_OK : B_ERROR;
+}
+
+
+static status_t
+sst_alloc_response_status(uint64 header, const uint32* words,
+	size_t wordCapacity, uint16* firmwareResult)
+{
+	terra_sst_alloc_stream_type_response response;
+	uint32 payloadBytes;
+
+	if (words == NULL
+			|| wordCapacity < (sizeof(response) + sizeof(words[0]) - 1)
+				/ sizeof(words[0])
+			|| firmwareResult == NULL) {
+		return B_BAD_VALUE;
+	}
+
+	/*
+	    A successful short reply has no allocation payload. When firmware
+	    sends the normal large reply, R52 additionally checks the result in
+	    snd_sst_alloc_response.str_type. That result occupies bytes 6 and 7,
+	    which are the upper half of the second mailbox word.
+	*/
+	*firmwareResult = 0;
+	if ((header & TERRA_SST_IPC_LARGE) == 0)
+		return B_OK;
+
+	payloadBytes = static_cast<uint32>(
+		header & TERRA_SST_IPC_PAYLOAD_LENGTH_MASK);
+	if (payloadBytes < sizeof(response))
+		return B_BAD_DATA;
+
+	memcpy(&response, words, sizeof(response));
+	*firmwareResult = response.result;
+	return *firmwareResult == 0 ? B_OK : B_ERROR;
+}
+
+
+static status_t
+read_sst_response_mailbox(volatile const uint32* mailbox, uint64 header,
+	uint32* words, size_t wordCapacity)
+{
+	uint32 payloadBytes;
+	size_t wordCount;
+
+	if (mailbox == NULL || words == NULL || wordCapacity == 0)
+		return B_BAD_VALUE;
+
+	memset(words, 0, wordCapacity * sizeof(words[0]));
+	if ((header & TERRA_SST_IPC_LARGE) == 0)
+		return B_OK;
+
+	payloadBytes = static_cast<uint32>(
+		header & TERRA_SST_IPC_PAYLOAD_LENGTH_MASK);
+	if (payloadBytes > TERRA_SST_MBOX_SIZE - TERRA_SST_MBOX_RECV_OFFSET)
+		return B_BAD_VALUE;
+
+	wordCount = (payloadBytes + sizeof(uint32) - 1) / sizeof(uint32);
+	if (wordCount > wordCapacity)
+		wordCount = wordCapacity;
+
+	mailbox += kSstMailboxReceiveWordOffset;
+	for (size_t i = 0; i < wordCount; i++)
+		words[i] = mailbox[i];
+
+	return B_OK;
+}
+
+
+static status_t
+validate_sst_firmware_init_message(volatile const uint32* mailbox,
+	uint64 header)
+{
+	volatile const uint32* receiveMailbox;
+	uint32 driverId;
+	uint32 messageId;
+	uint32 payloadBytes;
+	uint32 commandWord;
+	uint32 initResultWord;
+	uint16 commandId;
+	uint16 commandPayloadBytes;
+
+	if (mailbox == NULL || (header & TERRA_SST_IPC_LARGE) == 0)
+		return B_BAD_VALUE;
+
+	driverId = static_cast<uint32>(
+		(header >> TERRA_SST_IPC_DRV_ID_SHIFT) & 0x0f);
+	messageId = static_cast<uint32>(
+		(header >> TERRA_SST_IPC_MSG_ID_SHIFT) & 0xff);
+	if (driverId != 0 || messageId != TERRA_SST_IPC_CMD)
+		return B_BAD_VALUE;
+
+	payloadBytes = static_cast<uint32>(
+		header & TERRA_SST_IPC_PAYLOAD_LENGTH_MASK);
+	if (payloadBytes < sizeof(terra_sst_ipc_dsp_header)
+			+ sizeof(terra_sst_ipc_fw_init)
+			|| payloadBytes > TERRA_SST_MBOX_SIZE
+				- TERRA_SST_MBOX_RECV_OFFSET) {
+		return B_BAD_VALUE;
+	}
+
+	receiveMailbox = mailbox
+		+ (kSstMailboxReceiveWordOffset);
+	commandWord = receiveMailbox[1];
+	commandId = static_cast<uint16>(commandWord & 0xffff);
+	commandPayloadBytes = static_cast<uint16>(commandWord >> 16);
+	if (commandId != TERRA_SST_IPC_IA_FW_INIT_COMPLETE_MRFLD
+			|| (commandPayloadBytes != 0
+				&& (commandPayloadBytes < sizeof(terra_sst_ipc_fw_init)
+					|| commandPayloadBytes > payloadBytes
+						- sizeof(terra_sst_ipc_dsp_header)))) {
+		return B_BAD_VALUE;
+	}
+
+	initResultWord = receiveMailbox[
+		(sizeof(terra_sst_ipc_dsp_header)
+			+ sizeof(terra_sst_fw_version)
+			+ sizeof(terra_sst_fw_build_info)) / sizeof(uint32)];
+	return (initResultWord & 0xffff) == 0 ? B_OK : B_ERROR;
+}
+
+
 static void
 fill_sst_dsp_header(terra_sst_ipc_dsp_header* header, uint16 commandId,
 	uint8 pipeId, uint16 payloadLength)
@@ -2171,11 +3352,20 @@ fill_sst_dsp_header(terra_sst_ipc_dsp_header* header, uint16 commandId,
 	if (header == NULL)
 		return;
 
-	header->moduleIndexId = 0xff;
-	header->pipeId = pipeId;
-	header->moduleId = 0;
-	header->commandId = commandId;
-	header->payloadLength = payloadLength;
+	/*
+	    This header is sent as bytes to the DSP mailbox. Encode all eight
+	    bytes explicitly in wire order, including both bytes of each 16-bit
+	    field, so serialization does not rely on packed-field object access.
+	*/
+	uint8* bytes = reinterpret_cast<uint8*>(header);
+	bytes[0] = 0xff;
+	bytes[1] = pipeId;
+	bytes[2] = 0;
+	bytes[3] = 0;
+	bytes[4] = static_cast<uint8>(commandId & 0xff);
+	bytes[5] = static_cast<uint8>(commandId >> 8);
+	bytes[6] = static_cast<uint8>(payloadLength & 0xff);
+	bytes[7] = static_cast<uint8>(payloadLength >> 8);
 }
 
 
@@ -2197,9 +3387,9 @@ ack_sst_dsp_to_host_ipc(volatile uint8* shim, uint64 ipcValue,
 	    turning IPCD busy into done, setting ACK success in the low payload,
 	    and unmasking the busy interrupt for the next message.
 
-	    This diagnostic driver does not install the LPE interrupt handler yet.
-	    Keep the busy interrupt masked and poll/ack manually so firmware
-	    responses cannot turn into an unhandled interrupt storm.
+	    Synchronous setup commands run before the period interrupt handler is
+	    active. Keep the busy interrupt masked and poll/ack manually so their
+	    replies cannot turn into an unhandled interrupt storm.
 	*/
 	*ackIsrx = *sst_mmio64(shim, TERRA_SST_SHIM_ISRX);
 	value = *ackIsrx | TERRA_SST_ISRX_BUSY_INTERRUPT;
@@ -2221,7 +3411,14 @@ ack_sst_dsp_to_host_ipc(volatile uint8* shim, uint64 ipcValue,
 	*ackImrx = imrxValue | TERRA_SST_ISRX_BUSY_INTERRUPT;
 	*sst_mmio64(shim, TERRA_SST_SHIM_IMRX) = *ackImrx;
 
-	snooze(100000);
+	/*
+	    Linux returns from intel_sst_clear_intr_mrfld() immediately after these
+	    writes. The former diagnostic path slept for 100 ms before every
+	    post-ack snapshot. A normal playback route uses enough synchronous
+	    commands for those sleeps to consume the complete one-second producer
+	    window before DMA starts. The barrier above is the ordering guarantee;
+	    no hardware settling delay is part of this IPC acknowledgement.
+	*/
 	*postAckIsrx = *sst_mmio64(shim, TERRA_SST_SHIM_ISRX);
 	*postAckIpcd = *sst_mmio64(shim, TERRA_SST_SHIM_IPCD);
 }
@@ -2241,20 +3438,397 @@ mask_sst_busy_interrupt(volatile uint8* shim)
 }
 
 
+static void
+unmask_sst_busy_interrupt(volatile uint8* shim)
+{
+	uint64 imrx;
+
+	if (shim == NULL)
+		return;
+
+	imrx = *sst_mmio64(shim, TERRA_SST_SHIM_IMRX);
+	imrx &= ~TERRA_SST_ISRX_BUSY_INTERRUPT;
+	*sst_mmio64(shim, TERRA_SST_SHIM_IMRX) = imrx;
+	MemoryBarrier();
+}
+
+
+/*
+    Interrupt acknowledgement
+
+    This is the interrupt-safe form of ack_sst_dsp_to_host_ipc(). It mirrors
+    intel_sst_clear_intr_mrfld(): mask the busy source while inspecting the
+    message, clear ISRX, turn IPCD busy into done with a successful low
+    payload, then unmask the source. It must never sleep or allocate memory.
+*/
+static void
+ack_sst_dsp_to_host_interrupt(uint64 ipcValue)
+{
+	uint64 imrx;
+	uint64 acknowledgement;
+
+	imrx = *sst_mmio64(sSstInterruptShim, TERRA_SST_SHIM_IMRX);
+	imrx |= TERRA_SST_ISRX_BUSY_INTERRUPT;
+	*sst_mmio64(sSstInterruptShim, TERRA_SST_SHIM_IMRX) = imrx;
+
+	*sst_mmio64(sSstInterruptShim, TERRA_SST_SHIM_ISRX)
+		= TERRA_SST_ISRX_BUSY_INTERRUPT;
+	MemoryBarrier();
+
+	acknowledgement = ipcValue;
+	acknowledgement &= ~TERRA_SST_IPC_BUSY;
+	acknowledgement |= TERRA_SST_IPC_DONE;
+	acknowledgement &= 0xffffffff00000000ULL;
+	acknowledgement |= TERRA_SST_IPC_ACK_SUCCESS;
+	*sst_mmio64(sSstInterruptShim, TERRA_SST_SHIM_IPCD) = acknowledgement;
+	MemoryBarrier();
+
+	imrx &= ~TERRA_SST_ISRX_BUSY_INTERRUPT;
+	*sst_mmio64(sSstInterruptShim, TERRA_SST_SHIM_IMRX) = imrx;
+}
+
+
+static void
+reset_playback_interrupt_state(void)
+{
+	cpu_status interruptState;
+	int32 semaphoreCount;
+
+	interruptState = disable_interrupts();
+	acquire_spinlock(&sPlaybackLock);
+	/*
+	    Haiku reports the buffer which is currently playing. SST begins at
+	    buffer zero, so the first period interrupt advances the current buffer
+	    to one. Keep the frame counter monotonic because MultiAudioNode uses it
+	    to discipline the physical output time source. Resetting it while the
+	    node remains alive makes TimeComputer perform unsigned subtraction
+	    across the old and new frame bases.
+
+	    Pipeline IPC can keep the exchange thread busy for much longer than one
+	    period. Account for that real-time gap before switching the cycle origin
+	    to hardware buffer zero.
+	*/
+	advance_software_playback_clock_locked(system_time());
+	sPlaybackBufferCycle = 0;
+	sLastPlaybackReportedCycle = -1;
+	sPlaybackFaultStatus = B_OK;
+	release_spinlock(&sPlaybackLock);
+	restore_interrupts(interruptState);
+
+	/*
+	    A diagnostic start may have accumulated period notifications before
+	    Media Server entered buffer_exchange(). Discard those stale wakeups so
+	    the first returned cycle always corresponds to a new DSP period.
+	*/
+	if (sPlaybackReadySemaphore < B_OK)
+		return;
+
+	while (get_sem_count(sPlaybackReadySemaphore, &semaphoreCount) == B_OK
+			&& semaphoreCount > 0) {
+		if (acquire_sem_etc(sPlaybackReadySemaphore, 1,
+				B_RELATIVE_TIMEOUT, 0) != B_OK) {
+			break;
+		}
+	}
+}
+
+
+static int32
+terra_sst_interrupt_handler(void* cookie)
+{
+	uint64 isrx;
+	uint64 ipcd;
+	uint64 ipcx;
+	uint32 payloadBytes;
+	uint32 firstWord;
+	uint32 secondWord;
+	uint32 driverId;
+	uint32 messageId;
+	uint16 commandId = 0xffff;
+	uint8 pipeId = 0xff;
+	bool wakePlayback = false;
+	bool handled = false;
+	bigtime_t now;
+
+	(void)cookie;
+
+	if (sSstInterruptShim == NULL)
+		return B_UNHANDLED_INTERRUPT;
+
+	isrx = *sst_mmio64(sSstInterruptShim, TERRA_SST_SHIM_ISRX);
+	if ((isrx & (TERRA_SST_ISRX_DONE_INTERRUPT
+			| TERRA_SST_ISRX_BUSY_INTERRUPT)) == 0) {
+		return B_UNHANDLED_INTERRUPT;
+	}
+
+	/*
+	    A done interrupt means the DSP accepted the host-to-DSP mailbox. Clear
+	    the done bit in IPCX before acknowledging ISRX so the next command can
+	    use the mailbox.
+	*/
+	if ((isrx & TERRA_SST_ISRX_DONE_INTERRUPT) != 0) {
+		ipcx = *sst_mmio64(sSstInterruptShim, TERRA_SST_SHIM_IPCX);
+		ipcx &= ~TERRA_SST_IPC_DONE;
+		*sst_mmio64(sSstInterruptShim, TERRA_SST_SHIM_IPCX) = ipcx;
+		*sst_mmio64(sSstInterruptShim, TERRA_SST_SHIM_ISRX)
+			= TERRA_SST_ISRX_DONE_INTERRUPT;
+		handled = true;
+	}
+
+	if ((isrx & TERRA_SST_ISRX_BUSY_INTERRUPT) == 0)
+		return handled ? B_HANDLED_INTERRUPT : B_UNHANDLED_INTERRUPT;
+
+	ipcd = *sst_mmio64(sSstInterruptShim, TERRA_SST_SHIM_IPCD);
+	if ((ipcd & TERRA_SST_IPC_BUSY) == 0) {
+		/*
+		    ISRX can remain asserted briefly after firmware clears IPCD.
+		    Acknowledge that stale source so a shared level-triggered IRQ
+		    cannot spin forever without an actionable mailbox message.
+		*/
+		*sst_mmio64(sSstInterruptShim, TERRA_SST_SHIM_ISRX)
+			= TERRA_SST_ISRX_BUSY_INTERRUPT;
+		return B_HANDLED_INTERRUPT;
+	}
+
+	/*
+	    Linux copies large DSP messages from the receive mailbox while busy is
+	    masked. Terra period and underrun events contain the normal eight-byte
+	    DSP header there. Accept the documented short form as a fallback so a
+	    firmware revision cannot turn an otherwise valid event into an IRQ
+	    storm.
+	*/
+	mask_sst_busy_interrupt(sSstInterruptShim);
+	payloadBytes = static_cast<uint32>(
+		ipcd & TERRA_SST_IPC_PAYLOAD_LENGTH_MASK);
+	if ((ipcd & TERRA_SST_IPC_LARGE) != 0
+			&& sSstInterruptMailbox != NULL
+			&& payloadBytes >= sizeof(terra_sst_ipc_dsp_header)
+			&& payloadBytes <= TERRA_SST_MBOX_SIZE
+				- TERRA_SST_MBOX_RECV_OFFSET) {
+		volatile const uint32* receiveMailbox = sSstInterruptMailbox
+			+ kSstMailboxReceiveWordOffset;
+		firstWord = receiveMailbox[0];
+		secondWord = receiveMailbox[1];
+		pipeId = static_cast<uint8>((firstWord >> 8) & 0xff);
+		commandId = static_cast<uint16>(secondWord & 0xffff);
+	} else if ((ipcd & TERRA_SST_IPC_LARGE) == 0) {
+		firstWord = static_cast<uint32>(
+			ipcd & TERRA_SST_IPC_PAYLOAD_LENGTH_MASK);
+		commandId = static_cast<uint16>(firstWord & 0xffff);
+		pipeId = static_cast<uint8>((firstWord >> 16) & 0xff);
+	}
+
+	driverId = static_cast<uint32>(
+		(ipcd >> TERRA_SST_IPC_DRV_ID_SHIFT) & 0x0f);
+	messageId = static_cast<uint32>(
+		(ipcd >> TERRA_SST_IPC_MSG_ID_SHIFT) & 0xff);
+
+	acquire_spinlock(&sPlaybackLock);
+	sLastPlaybackInterruptIpcd = ipcd;
+	sLastPlaybackInterruptMessage = messageId;
+	sLastPlaybackInterruptCommand = commandId;
+	sLastPlaybackInterruptPipe = pipeId;
+	if (driverId == 0 && pipeId == TERRA_SST_PIPE_MEDIA1_IN
+			&& commandId == TERRA_SST_IPC_PERIOD_ELAPSED_MRFLD) {
+		now = system_time();
+		sPlaybackBufferCycle++;
+		if (sPlaybackBufferCycle
+				>= static_cast<int32>(TERRA_SST_TEST_PCM_PERIOD_COUNT)) {
+			sPlaybackBufferCycle = 0;
+		}
+		sPlaybackRealTime = now;
+		sPlaybackFramesCount += static_cast<bigtime_t>(
+			TERRA_SST_TEST_PCM_PERIOD_FRAMES);
+		sPlaybackPeriodInterrupts++;
+		wakePlayback = true;
+	} else if (driverId == 0 && pipeId == TERRA_SST_PIPE_MEDIA1_IN
+			&& commandId == TERRA_SST_IPC_BUFFER_UNDERRUN_MRFLD) {
+		sPlaybackFaultStatus = B_DEV_NOT_READY;
+		sPlaybackUnderruns++;
+		wakePlayback = true;
+	} else {
+		sPlaybackUnknownMessages++;
+	}
+	release_spinlock(&sPlaybackLock);
+
+	ack_sst_dsp_to_host_interrupt(ipcd);
+
+	if (wakePlayback && sPlaybackReadySemaphore >= B_OK) {
+		release_sem_etc(sPlaybackReadySemaphore, 1, B_DO_NOT_RESCHEDULE);
+		return B_INVOKE_SCHEDULER;
+	}
+
+	return B_HANDLED_INTERRUPT;
+}
+
+
+static status_t
+validate_owned_lpe_resources(terra_sst_lpe_resource_snapshot* _snapshot)
+{
+	terra_sst_lpe_resource_snapshot snapshot;
+	status_t status;
+
+	status = terra_sst_lpe_get_resource_snapshot(&snapshot);
+	if (status != B_OK)
+		return status;
+	if (!snapshot.attached || snapshot.resourceStatus != B_OK
+			|| snapshot.mappingStatus != B_OK) {
+		return B_NO_INIT;
+	}
+
+	/*
+	    Firmware copy and interrupt installation are allowed only through the
+	    ACPI owner that has already claimed Terra's exact published resources.
+	    This prevents a stale or partially attached node from turning a bad
+	    physical range into a kernel mapping.
+	*/
+	if (snapshot.lpeBase != TERRA_SST_LPE_HOST_BASE
+			|| snapshot.lpeSize != TERRA_SST_LPE_HOST_SIZE
+			|| snapshot.firmwareBase != TERRA_SST_DDR_HOST_BASE
+			|| snapshot.firmwareSize != TERRA_SST_DDR_HOST_SIZE
+			|| snapshot.iram == NULL
+			|| snapshot.iramSize != TERRA_SST_IRAM_SIZE
+			|| snapshot.dram == NULL
+			|| snapshot.dramSize != TERRA_SST_DRAM_SIZE
+			|| snapshot.shim == NULL
+			|| snapshot.shimSize != TERRA_SST_SHIM_SIZE
+			|| snapshot.mailbox == NULL
+			|| snapshot.mailboxSize != TERRA_SST_MBOX_SIZE
+			|| snapshot.ddr == NULL
+			|| snapshot.ddrSize != TERRA_SST_DDR_HOST_SIZE
+			|| snapshot.irqCount <= TERRA_SST_LPE_IPC_IRQ_INDEX) {
+		return B_BAD_DATA;
+	}
+
+	if (_snapshot != NULL)
+		*_snapshot = snapshot;
+	return B_OK;
+}
+
+
+static status_t
+ensure_sst_interrupt_ready(void)
+{
+	terra_sst_lpe_resource_snapshot snapshot;
+	status_t status;
+	uint32 irq;
+
+	if (sSstInterruptInstalled)
+		return B_OK;
+
+	status = validate_owned_lpe_resources(&snapshot);
+	if (status != B_OK)
+		return status;
+
+	irq = snapshot.irqs[TERRA_SST_LPE_IPC_IRQ_INDEX];
+	if (irq == 0 || irq > 0x7fffffffU)
+		return B_BAD_DATA;
+
+	if (sPlaybackReadySemaphore < B_OK) {
+		sPlaybackReadySemaphore = create_sem(0, "terra SST playback ready");
+		if (sPlaybackReadySemaphore < B_OK)
+			return sPlaybackReadySemaphore;
+	}
+
+	status = get_lpe_resource_mapping(TERRA_SST_SHIM_OFFSET,
+		TERRA_SST_SHIM_SIZE,
+		&sSstInterruptShim);
+	if (status != B_OK)
+		return status;
+
+	status = get_lpe_resource_mapping(TERRA_SST_MBOX_OFFSET,
+		TERRA_SST_MBOX_SIZE,
+		&sSstInterruptMailbox);
+	if (status != B_OK) {
+		sSstInterruptShim = NULL;
+		return status;
+	}
+
+	mask_sst_busy_interrupt(sSstInterruptShim);
+	sSstInterruptLine = static_cast<int32>(irq);
+	status = install_io_interrupt_handler(sSstInterruptLine,
+		terra_sst_interrupt_handler, NULL, 0);
+	if (status != B_OK) {
+		sSstInterruptMailbox = NULL;
+		sSstInterruptShim = NULL;
+		sSstInterruptLine = -1;
+		return status;
+	}
+
+	sSstInterruptInstalled = true;
+	/*
+	    Leave busy masked until START has published sStreamRunning and reset
+	    the cycle counters. START performs the matching unmask. This closes
+	    the first-period race and prevents an old mailbox notification from
+	    entering a half-created stream.
+	*/
+	dprintf(DRIVER_NAME ": installed SST IPC interrupt handler on IRQ %"
+		B_PRId32 "\n", sSstInterruptLine);
+	return B_OK;
+}
+
+
+static void
+teardown_sst_interrupt(void)
+{
+	if (sSstInterruptShim != NULL)
+		mask_sst_busy_interrupt(sSstInterruptShim);
+
+	if (sSstInterruptInstalled) {
+		remove_io_interrupt_handler(sSstInterruptLine,
+			terra_sst_interrupt_handler, NULL);
+		sSstInterruptInstalled = false;
+	}
+
+	sSstInterruptMailbox = NULL;
+	sSstInterruptShim = NULL;
+	sSstInterruptLine = -1;
+
+	if (sPlaybackReadySemaphore >= B_OK)
+		delete_sem(sPlaybackReadySemaphore);
+	sPlaybackReadySemaphore = -1;
+}
+
+
 static status_t
 start_sst_dsp_after_firmware_copy(void)
 {
-	area_id area;
 	volatile uint8* shim;
 	volatile uint64* csr;
+	status_t status;
 	uint64 value;
 
-	area = map_volatile_physical_memory("terra_sst_shim_start",
-		TERRA_SST_LPE_HOST_BASE + TERRA_SST_SHIM_OFFSET,
-		TERRA_SST_SHIM_SIZE, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &shim);
-	if (area < B_OK) {
-		sLastShimStartStatus = area;
-		return area;
+	/*
+	    Every boot must prove its own firmware-ready notification. Leaving any
+	    of these fields from an earlier boot could incorrectly promote a timed
+	    out DSP to FIRMWARE_RUNNING and allow later mailbox writes to dead or
+	    uninitialized firmware.
+	*/
+	sLastShimStartStatus = B_BUSY;
+	sLastShimCsrBeforeStart = 0;
+	sLastShimCsrStartAsserted = 0;
+	sLastShimCsrStarted = 0;
+	sLastShimImrxBeforeStart = 0;
+	sLastShimImrxConfigured = 0;
+	sLastShimIpcx = 0;
+	sLastShimIpcd = 0;
+	sLastShimIsrx = 0;
+	sLastShimIsrd = 0;
+	sLastShimIpcPolls = 0;
+	sLastMboxReceiveStatus = B_NO_INIT;
+	memset(sLastMboxReceiveWords, 0, sizeof(sLastMboxReceiveWords));
+	sLastIpcAckStatus = B_NO_INIT;
+	sLastIpcAckIsrx = 0;
+	sLastIpcAckIpcd = 0;
+	sLastIpcAckImrx = 0;
+	sLastPostAckIsrx = 0;
+	sLastPostAckIpcd = 0;
+
+	status = get_lpe_resource_mapping(TERRA_SST_SHIM_OFFSET,
+		TERRA_SST_SHIM_SIZE, &shim);
+	if (status != B_OK) {
+		sLastShimStartStatus = status;
+		return status;
 	}
 
 	csr = sst_mmio64(shim, TERRA_SST_SHIM_CSR);
@@ -2288,46 +3862,51 @@ start_sst_dsp_after_firmware_copy(void)
 		sLastShimIsrd = *sst_mmio64(shim, TERRA_SST_SHIM_ISRD);
 		sLastShimIpcPolls = poll + 1;
 
-		if (sLastShimIpcx != 0 || sLastShimIpcd != 0
-				|| sLastShimIsrx != 0 || sLastShimIsrd != 0) {
+		if ((sLastShimIpcd & TERRA_SST_IPC_BUSY) != 0)
 			break;
-		}
 	}
 
-	if (sLastShimIpcd != 0) {
-		area_id mailboxArea;
-		volatile const uint32* receiveMailbox;
+	if ((sLastShimIpcd & TERRA_SST_IPC_BUSY) == 0) {
+		sLastShimStartStatus = B_TIMED_OUT;
+		return B_TIMED_OUT;
+	}
+
+	{
+		volatile uint32* mailbox;
 
 		/*
 		    Linux's mbox_recv_off is relative to the mailbox block, not the
-		    SHIM block. Map that receive page separately so the diagnostic
-		    payload read stays inside the intended MMIO area.
+		    SHIM block. Map the complete mailbox and validate the length in the
+		    IPC header before reading the receive portion. The ACPI owner
+		    retains the complete mailbox mapping for the device lifetime.
 		*/
-		void* mailboxAddress = NULL;
-		mailboxArea = map_physical_memory("terra_sst_mbox_recv",
-			TERRA_SST_LPE_HOST_BASE + TERRA_SST_MBOX_OFFSET
-				+ TERRA_SST_MBOX_RECV_OFFSET,
-			B_PAGE_SIZE, B_ANY_KERNEL_ADDRESS, B_KERNEL_READ_AREA,
-			&mailboxAddress);
-		receiveMailbox = static_cast<volatile const uint32*>(mailboxAddress);
-		if (mailboxArea < B_OK) {
-			sLastMboxReceiveStatus = mailboxArea;
+		status = get_lpe_resource_mapping(TERRA_SST_MBOX_OFFSET,
+			TERRA_SST_MBOX_SIZE, &mailbox);
+		if (status != B_OK) {
+			sLastMboxReceiveStatus = status;
 		} else {
-			for (uint32 i = 0; i < 8; i++)
-				sLastMboxReceiveWords[i] = receiveMailbox[i];
-
-			delete_area(mailboxArea);
-			sLastMboxReceiveStatus = B_OK;
+			sLastMboxReceiveStatus = read_sst_response_mailbox(mailbox,
+				sLastShimIpcd, sLastMboxReceiveWords,
+				sizeof(sLastMboxReceiveWords)
+					/ sizeof(sLastMboxReceiveWords[0]));
+			if (sLastMboxReceiveStatus == B_OK) {
+				sLastMboxReceiveStatus = validate_sst_firmware_init_message(
+					mailbox, sLastShimIpcd);
+			}
 		}
 
 		ack_sst_dsp_to_host_ipc(shim, sLastShimIpcd,
 			sLastShimImrxConfigured, &sLastIpcAckIsrx,
 			&sLastIpcAckIpcd, &sLastIpcAckImrx,
 			&sLastPostAckIsrx, &sLastPostAckIpcd);
-		sLastIpcAckStatus = B_OK;
+		sLastIpcAckStatus = sLastMboxReceiveStatus;
 	}
 
-	delete_area(area);
+	status = sLastIpcAckStatus;
+	if (status != B_OK) {
+		sLastShimStartStatus = status;
+		return status;
+	}
 
 	sLastShimStartStatus = B_OK;
 	dprintf(DRIVER_NAME ": SHIM start after firmware copy: before=%"
@@ -2343,11 +3922,9 @@ start_sst_dsp_after_firmware_copy(void)
 static status_t
 post_sst_get_fw_version_ipc(void)
 {
-	area_id shimArea;
-	area_id mailboxArea;
 	volatile uint8* shim;
 	volatile uint32* mailbox;
-	terra_sst_ipc_dsp_header dspHeader;
+	terra_sst_ipc_dsp_header dspHeader = {};
 	uint64 header;
 	status_t status = B_OK;
 
@@ -2370,26 +3947,25 @@ post_sst_get_fw_version_ipc(void)
 	sLastHostIpcPostAckIsrx = 0;
 	sLastHostIpcPostAckIpcd = 0;
 
-	shimArea = map_volatile_physical_memory("terra_sst_host_ipc_shim",
-		TERRA_SST_LPE_HOST_BASE + TERRA_SST_SHIM_OFFSET,
-		TERRA_SST_SHIM_SIZE, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &shim);
-	if (shimArea < B_OK) {
-		sLastHostIpcStatus = shimArea;
-		return shimArea;
+	status = get_lpe_resource_mapping(TERRA_SST_SHIM_OFFSET,
+		TERRA_SST_SHIM_SIZE, &shim);
+	if (status != B_OK) {
+		sLastHostIpcStatus = status;
+		return status;
 	}
 
-	mailboxArea = map_volatile_physical_memory("terra_sst_host_ipc_mbox",
-		TERRA_SST_LPE_HOST_BASE + TERRA_SST_MBOX_OFFSET,
-		TERRA_SST_MBOX_SIZE, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &mailbox);
-	if (mailboxArea < B_OK) {
-		delete_area(shimArea);
-		sLastHostIpcStatus = mailboxArea;
-		return mailboxArea;
+	status = get_lpe_resource_mapping(TERRA_SST_MBOX_OFFSET,
+		TERRA_SST_MBOX_SIZE, &mailbox);
+	if (status != B_OK) {
+		sLastHostIpcStatus = status;
+		return status;
 	}
 
 	sLastHostIpcIpcxBefore =
 		*sst_mmio64(shim, TERRA_SST_SHIM_IPCX);
-	if ((sLastHostIpcIpcxBefore & TERRA_SST_IPC_BUSY) != 0) {
+	sLastHostIpcIpcd = *sst_mmio64(shim, TERRA_SST_SHIM_IPCD);
+	if ((sLastHostIpcIpcxBefore & TERRA_SST_IPC_BUSY) != 0
+			|| (sLastHostIpcIpcd & TERRA_SST_IPC_BUSY) != 0) {
 		status = B_BUSY;
 		goto out;
 	}
@@ -2430,27 +4006,21 @@ post_sst_get_fw_version_ipc(void)
 		goto out;
 	}
 
-	if ((sLastHostIpcIpcd & TERRA_SST_IPC_LARGE) != 0) {
-		volatile const uint32* receiveMailbox;
-
-		receiveMailbox = mailbox
-			+ (TERRA_SST_MBOX_RECV_OFFSET / sizeof(uint32));
-		for (uint32 i = 0; i < 8; i++)
-			sLastHostIpcMboxWords[i] = receiveMailbox[i];
-
-		sLastHostIpcMboxStatus = B_OK;
-	}
+	sLastHostIpcMboxStatus = read_sst_response_mailbox(mailbox,
+		sLastHostIpcIpcd, sLastHostIpcMboxWords,
+		sizeof(sLastHostIpcMboxWords) / sizeof(sLastHostIpcMboxWords[0]));
 
 	ack_sst_dsp_to_host_ipc(shim, sLastHostIpcIpcd,
 		*sst_mmio64(shim, TERRA_SST_SHIM_IMRX),
 		&sLastHostIpcAckIsrx, &sLastHostIpcAckIpcd,
 		&sLastHostIpcAckImrx, &sLastHostIpcPostAckIsrx,
 		&sLastHostIpcPostAckIpcd);
+	status = sLastHostIpcMboxStatus;
+	if (status == B_OK)
+		status = sst_ipc_response_status(sLastHostIpcIpcd,
+			TERRA_SST_IPC_CMD);
 
 out:
-	delete_area(mailboxArea);
-	delete_area(shimArea);
-
 	sLastHostIpcStatus = status;
 	return status;
 }
@@ -2474,7 +4044,7 @@ encode_sst_ssp_slot_mode(void)
 
 
 static void
-fill_sst_ssp_command(terra_sst_sba_hw_set_ssp* command)
+fill_sst_ssp_command(terra_sst_sba_hw_set_ssp* command, bool enable)
 {
 	if (command == NULL)
 		return;
@@ -2493,22 +4063,22 @@ fill_sst_ssp_command(terra_sst_sba_hw_set_ssp* command)
 	command->header.commandId = TERRA_SST_SBA_HW_SET_SSP;
 	command->header.length = sizeof(*command) - sizeof(command->header);
 	command->selection = TERRA_SST_SSP_CODEC;
-	command->switchState = TERRA_SST_SSP_SWITCH_ON;
+	command->switchState = enable
+		? TERRA_SST_SSP_SWITCH_ON : TERRA_SST_SSP_SWITCH_OFF;
 	command->slotMode = encode_sst_ssp_slot_mode();
 	command->activeTxSlotMap = 0xff00 | 0x0f;
 	command->activeRxSlotMap = 0xff00 | 0x0f;
 	command->frameSyncFrequency = TERRA_SST_SSP_FS_48_KHZ;
-	command->polarity = TERRA_SST_SSP_FS_ACTIVE_HIGH;
+	command->polarity = TERRA_SST_SSP_FS_ACTIVE_HIGH
+		| (TERRA_SST_SSP_DATA_POLARITY << 8);
 	command->frameSyncWidth = 1;
 	command->protocolStartDelay = TERRA_SST_SSP_MODE_PCM;
 }
 
 
 static status_t
-post_sst_configure_ssp_ipc(void)
+post_sst_hw_set_ssp_ipc(bool enable)
 {
-	area_id shimArea;
-	area_id mailboxArea;
 	volatile uint8* shim;
 	volatile uint32* mailbox;
 	terra_sst_sba_hw_set_ssp command;
@@ -2536,28 +4106,27 @@ post_sst_configure_ssp_ipc(void)
 	sLastHostIpcPostAckIsrx = 0;
 	sLastHostIpcPostAckIpcd = 0;
 
-	fill_sst_ssp_command(&command);
+	fill_sst_ssp_command(&command, enable);
 
-	shimArea = map_volatile_physical_memory("terra_sst_ssp_ipc_shim",
-		TERRA_SST_LPE_HOST_BASE + TERRA_SST_SHIM_OFFSET,
-		TERRA_SST_SHIM_SIZE, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &shim);
-	if (shimArea < B_OK) {
-		sLastHostIpcStatus = shimArea;
-		return shimArea;
+	status = get_lpe_resource_mapping(TERRA_SST_SHIM_OFFSET,
+		TERRA_SST_SHIM_SIZE, &shim);
+	if (status != B_OK) {
+		sLastHostIpcStatus = status;
+		return status;
 	}
 
-	mailboxArea = map_volatile_physical_memory("terra_sst_ssp_ipc_mbox",
-		TERRA_SST_LPE_HOST_BASE + TERRA_SST_MBOX_OFFSET,
-		TERRA_SST_MBOX_SIZE, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &mailbox);
-	if (mailboxArea < B_OK) {
-		delete_area(shimArea);
-		sLastHostIpcStatus = mailboxArea;
-		return mailboxArea;
+	status = get_lpe_resource_mapping(TERRA_SST_MBOX_OFFSET,
+		TERRA_SST_MBOX_SIZE, &mailbox);
+	if (status != B_OK) {
+		sLastHostIpcStatus = status;
+		return status;
 	}
 
 	sLastHostIpcIpcxBefore =
 		*sst_mmio64(shim, TERRA_SST_SHIM_IPCX);
-	if ((sLastHostIpcIpcxBefore & TERRA_SST_IPC_BUSY) != 0) {
+	sLastHostIpcIpcd = *sst_mmio64(shim, TERRA_SST_SHIM_IPCD);
+	if ((sLastHostIpcIpcxBefore & TERRA_SST_IPC_BUSY) != 0
+			|| (sLastHostIpcIpcd & TERRA_SST_IPC_BUSY) != 0) {
 		status = B_BUSY;
 		goto out;
 	}
@@ -2594,27 +4163,21 @@ post_sst_configure_ssp_ipc(void)
 		goto out;
 	}
 
-	if ((sLastHostIpcIpcd & TERRA_SST_IPC_LARGE) != 0) {
-		volatile const uint32* receiveMailbox;
-
-		receiveMailbox = mailbox
-			+ (TERRA_SST_MBOX_RECV_OFFSET / sizeof(uint32));
-		for (uint32 i = 0; i < 8; i++)
-			sLastHostIpcMboxWords[i] = receiveMailbox[i];
-
-		sLastHostIpcMboxStatus = B_OK;
-	}
+	sLastHostIpcMboxStatus = read_sst_response_mailbox(mailbox,
+		sLastHostIpcIpcd, sLastHostIpcMboxWords,
+		sizeof(sLastHostIpcMboxWords) / sizeof(sLastHostIpcMboxWords[0]));
 
 	ack_sst_dsp_to_host_ipc(shim, sLastHostIpcIpcd,
 		*sst_mmio64(shim, TERRA_SST_SHIM_IMRX),
 		&sLastHostIpcAckIsrx, &sLastHostIpcAckIpcd,
 		&sLastHostIpcAckImrx, &sLastHostIpcPostAckIsrx,
 		&sLastHostIpcPostAckIpcd);
+	status = sLastHostIpcMboxStatus;
+	if (status == B_OK)
+		status = sst_ipc_response_status(sLastHostIpcIpcd,
+			TERRA_SST_IPC_CMD);
 
 out:
-	delete_area(mailboxArea);
-	delete_area(shimArea);
-
 	sLastHostIpcStatus = status;
 	return status;
 }
@@ -2622,7 +4185,7 @@ out:
 
 static void
 fill_sst_swm_command(terra_sst_sba_set_swm* command, uint16 outputLocationId,
-	uint16 inputLocationId)
+	uint16 inputLocationId, bool enable)
 {
 	if (command == NULL)
 		return;
@@ -2634,7 +4197,7 @@ fill_sst_swm_command(terra_sst_sba_set_swm* command, uint16 outputLocationId,
 	command->header.length = sizeof(*command) - sizeof(command->header);
 	command->outputLocationId = outputLocationId;
 	command->outputModuleId = TERRA_SST_DSP_DEFAULT_MODULE_ID;
-	command->switchState = TERRA_SST_SWM_ON;
+	command->switchState = enable ? TERRA_SST_SWM_ON : TERRA_SST_SWM_OFF;
 	command->inputCount = 1;
 	command->input[0].locationId = inputLocationId;
 	command->input[0].moduleId = TERRA_SST_DSP_DEFAULT_MODULE_ID;
@@ -2643,10 +4206,8 @@ fill_sst_swm_command(terra_sst_sba_set_swm* command, uint16 outputLocationId,
 
 static status_t
 post_sst_swm_route_ipc(uint32 taskId, uint16 outputLocationId,
-	uint16 inputLocationId)
+	uint16 inputLocationId, bool enable)
 {
-	area_id shimArea;
-	area_id mailboxArea;
 	volatile uint8* shim;
 	volatile uint32* mailbox;
 	terra_sst_sba_set_swm command;
@@ -2673,28 +4234,27 @@ post_sst_swm_route_ipc(uint32 taskId, uint16 outputLocationId,
 	sLastHostIpcPostAckIsrx = 0;
 	sLastHostIpcPostAckIpcd = 0;
 
-	fill_sst_swm_command(&command, outputLocationId, inputLocationId);
+	fill_sst_swm_command(&command, outputLocationId, inputLocationId, enable);
 
-	shimArea = map_volatile_physical_memory("terra_sst_swm_ipc_shim",
-		TERRA_SST_LPE_HOST_BASE + TERRA_SST_SHIM_OFFSET,
-		TERRA_SST_SHIM_SIZE, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &shim);
-	if (shimArea < B_OK) {
-		sLastHostIpcStatus = shimArea;
-		return shimArea;
+	status = get_lpe_resource_mapping(TERRA_SST_SHIM_OFFSET,
+		TERRA_SST_SHIM_SIZE, &shim);
+	if (status != B_OK) {
+		sLastHostIpcStatus = status;
+		return status;
 	}
 
-	mailboxArea = map_volatile_physical_memory("terra_sst_swm_ipc_mbox",
-		TERRA_SST_LPE_HOST_BASE + TERRA_SST_MBOX_OFFSET,
-		TERRA_SST_MBOX_SIZE, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &mailbox);
-	if (mailboxArea < B_OK) {
-		delete_area(shimArea);
-		sLastHostIpcStatus = mailboxArea;
-		return mailboxArea;
+	status = get_lpe_resource_mapping(TERRA_SST_MBOX_OFFSET,
+		TERRA_SST_MBOX_SIZE, &mailbox);
+	if (status != B_OK) {
+		sLastHostIpcStatus = status;
+		return status;
 	}
 
 	sLastHostIpcIpcxBefore =
 		*sst_mmio64(shim, TERRA_SST_SHIM_IPCX);
-	if ((sLastHostIpcIpcxBefore & TERRA_SST_IPC_BUSY) != 0) {
+	sLastHostIpcIpcd = *sst_mmio64(shim, TERRA_SST_SHIM_IPCD);
+	if ((sLastHostIpcIpcxBefore & TERRA_SST_IPC_BUSY) != 0
+			|| (sLastHostIpcIpcd & TERRA_SST_IPC_BUSY) != 0) {
 		status = B_BUSY;
 		goto out;
 	}
@@ -2729,49 +4289,371 @@ post_sst_swm_route_ipc(uint32 taskId, uint16 outputLocationId,
 		goto out;
 	}
 
-	if ((sLastHostIpcIpcd & TERRA_SST_IPC_LARGE) != 0) {
-		volatile const uint32* receiveMailbox;
-
-		receiveMailbox = mailbox
-			+ (TERRA_SST_MBOX_RECV_OFFSET / sizeof(uint32));
-		for (uint32 i = 0; i < 8; i++)
-			sLastHostIpcMboxWords[i] = receiveMailbox[i];
-
-		sLastHostIpcMboxStatus = B_OK;
-	}
+	sLastHostIpcMboxStatus = read_sst_response_mailbox(mailbox,
+		sLastHostIpcIpcd, sLastHostIpcMboxWords,
+		sizeof(sLastHostIpcMboxWords) / sizeof(sLastHostIpcMboxWords[0]));
 
 	ack_sst_dsp_to_host_ipc(shim, sLastHostIpcIpcd,
 		*sst_mmio64(shim, TERRA_SST_SHIM_IMRX),
 		&sLastHostIpcAckIsrx, &sLastHostIpcAckIpcd,
 		&sLastHostIpcAckImrx, &sLastHostIpcPostAckIsrx,
 		&sLastHostIpcPostAckIpcd);
+	status = sLastHostIpcMboxStatus;
+	if (status == B_OK)
+		status = sst_ipc_response_status(sLastHostIpcIpcd,
+			TERRA_SST_IPC_CMD);
 
 out:
-	delete_area(mailboxArea);
-	delete_area(shimArea);
-
 	sLastHostIpcStatus = status;
 	return status;
 }
 
 
 static status_t
+post_sst_blocking_command(uint32 messageId, uint32 taskId, uint16 commandId,
+	const void* command, uint32 commandSize)
+{
+	volatile uint8* shim;
+	volatile uint32* mailbox;
+	uint64 header;
+	status_t status = B_OK;
+
+	if (command == NULL || commandSize < sizeof(terra_sst_sba_header)
+			|| commandSize > TERRA_SST_MBOX_RECV_OFFSET) {
+		return B_BAD_VALUE;
+	}
+
+	sLastHostIpcStatus = B_BUSY;
+	sLastHostIpcMessage = messageId;
+	sLastHostIpcTask = taskId;
+	sLastHostIpcPipe = 0;
+	sLastHostIpcCommand = commandId;
+	sLastHostIpcIpcxBefore = 0;
+	sLastHostIpcIpcxPosted = 0;
+	sLastHostIpcIpcd = 0;
+	sLastHostIpcIsrx = 0;
+	sLastHostIpcIsrd = 0;
+	sLastHostIpcPolls = 0;
+	sLastHostIpcMboxStatus = B_NO_INIT;
+	memset(sLastHostIpcMboxWords, 0, sizeof(sLastHostIpcMboxWords));
+
+	status = get_lpe_resource_mapping(TERRA_SST_SHIM_OFFSET,
+		TERRA_SST_SHIM_SIZE, &shim);
+	if (status != B_OK) {
+		sLastHostIpcStatus = status;
+		return status;
+	}
+
+	status = get_lpe_resource_mapping(TERRA_SST_MBOX_OFFSET,
+		TERRA_SST_MBOX_SIZE, &mailbox);
+	if (status != B_OK) {
+		sLastHostIpcStatus = status;
+		return status;
+	}
+
+	sLastHostIpcIpcxBefore = *sst_mmio64(shim, TERRA_SST_SHIM_IPCX);
+	sLastHostIpcIpcd = *sst_mmio64(shim, TERRA_SST_SHIM_IPCD);
+	if ((sLastHostIpcIpcxBefore & TERRA_SST_IPC_BUSY) != 0
+			|| (sLastHostIpcIpcd & TERRA_SST_IPC_BUSY) != 0) {
+		status = B_BUSY;
+		goto out;
+	}
+
+	write_mailbox_payload(mailbox, TERRA_SST_MBOX_SEND_OFFSET, command,
+		commandSize);
+	header = build_sst_ipc_header(messageId, taskId,
+		TERRA_SST_IPC_PRIVATE_ID_DIAGNOSTIC, commandSize, true);
+
+	/*
+	    Synchronous setup responses use the same DSP-to-host busy source as
+	    period notifications. Keep it masked while polling and acknowledging
+	    the response so the interrupt handler cannot consume the command reply.
+	*/
+	mask_sst_busy_interrupt(shim);
+	*sst_mmio64(shim, TERRA_SST_SHIM_IPCX) = header;
+	sLastHostIpcIpcxPosted = *sst_mmio64(shim, TERRA_SST_SHIM_IPCX);
+
+	for (uint32 poll = 0; poll < 100; poll++) {
+		snooze(10000);
+		sLastHostIpcIpcd = *sst_mmio64(shim, TERRA_SST_SHIM_IPCD);
+		sLastHostIpcIsrx = *sst_mmio64(shim, TERRA_SST_SHIM_ISRX);
+		sLastHostIpcIsrd = *sst_mmio64(shim, TERRA_SST_SHIM_ISRD);
+		sLastHostIpcPolls = poll + 1;
+		if ((sLastHostIpcIpcd & TERRA_SST_IPC_BUSY) != 0)
+			break;
+	}
+
+	if ((sLastHostIpcIpcd & TERRA_SST_IPC_BUSY) == 0) {
+		status = B_TIMED_OUT;
+		goto out;
+	}
+
+	sLastHostIpcMboxStatus = read_sst_response_mailbox(mailbox,
+		sLastHostIpcIpcd, sLastHostIpcMboxWords,
+		sizeof(sLastHostIpcMboxWords) / sizeof(sLastHostIpcMboxWords[0]));
+	ack_sst_dsp_to_host_ipc(shim, sLastHostIpcIpcd,
+		*sst_mmio64(shim, TERRA_SST_SHIM_IMRX),
+		&sLastHostIpcAckIsrx, &sLastHostIpcAckIpcd,
+		&sLastHostIpcAckImrx, &sLastHostIpcPostAckIsrx,
+		&sLastHostIpcPostAckIpcd);
+
+	status = sLastHostIpcMboxStatus;
+	if (status == B_OK)
+		status = sst_ipc_response_status(sLastHostIpcIpcd, messageId);
+
+out:
+	sLastHostIpcStatus = status;
+	return status;
+}
+
+
+static status_t
+post_sst_vb_start_ipc(void)
+{
+	terra_sst_sba_header command;
+
+	memset(&command, 0, sizeof(command));
+	command.locationId = TERRA_SST_DSP_DEFAULT_LOCATION_ID;
+	command.moduleId = TERRA_SST_DSP_DEFAULT_MODULE_ID;
+	command.commandId = TERRA_SST_SBA_VB_START;
+	command.length = 0;
+
+	return post_sst_blocking_command(TERRA_SST_IPC_CMD,
+		TERRA_SST_TASK_ID_SBA, TERRA_SST_SBA_VB_START,
+		&command, sizeof(command));
+}
+
+
+static status_t
+post_sst_vb_idle_ipc(void)
+{
+	terra_sst_sba_header command;
+
+	memset(&command, 0, sizeof(command));
+	command.locationId = TERRA_SST_DSP_DEFAULT_LOCATION_ID;
+	command.moduleId = TERRA_SST_DSP_DEFAULT_MODULE_ID;
+	command.commandId = TERRA_SST_SBA_IDLE;
+	command.length = 0;
+
+	return post_sst_blocking_command(TERRA_SST_IPC_CMD,
+		TERRA_SST_TASK_ID_SBA, TERRA_SST_SBA_IDLE,
+		&command, sizeof(command));
+}
+
+
+static status_t
+post_sst_ssp_slot_map_ipc(void)
+{
+	terra_sst_ssp_slot_map command;
+	static const uint8 kSlotMap[8] = {1, 2, 4, 8, 16, 32, 64, 128};
+
+	memset(&command, 0, sizeof(command));
+	command.header.locationId = TERRA_SST_DSP_DEFAULT_LOCATION_ID;
+	command.header.moduleId = TERRA_SST_DSP_DEFAULT_MODULE_ID;
+	command.header.commandId = TERRA_SST_SBA_SET_SSP_SLOT_MAP;
+	command.header.length = sizeof(command) - sizeof(command.header);
+	command.parameterId = TERRA_SST_SBA_SET_SSP_SLOT_MAP;
+	command.parameterLength = sizeof(command.sspIndex)
+		+ sizeof(command.receiveSlotMap) + sizeof(command.transmitSlotMap);
+	command.sspIndex = TERRA_SST_SSP_CODEC;
+	memcpy(command.receiveSlotMap, kSlotMap, sizeof(kSlotMap));
+	memcpy(command.transmitSlotMap, kSlotMap, sizeof(kSlotMap));
+
+	return post_sst_blocking_command(TERRA_SST_IPC_SET_PARAMS,
+		TERRA_SST_TASK_ID_SBA, TERRA_SST_SBA_SET_SSP_SLOT_MAP,
+		&command, sizeof(command));
+}
+
+
+static status_t
+post_sst_configure_ssp_ipc(void)
+{
+	status_t idleStatus;
+	status_t offStatus;
+	status_t status;
+
+	status = post_sst_vb_start_ipc();
+	if (status != B_OK)
+		return status;
+
+	status = post_sst_hw_set_ssp_ipc(true);
+	if (status != B_OK) {
+		offStatus = post_sst_hw_set_ssp_ipc(false);
+		idleStatus = post_sst_vb_idle_ipc();
+		if (offStatus != B_OK || idleStatus != B_OK)
+			sSstSspConfigured = true;
+		return status;
+	}
+
+	return B_OK;
+}
+
+
+static status_t
+post_sst_media_path_ipc(uint32 taskId, uint16 locationId, bool enable)
+{
+	terra_sst_sba_set_media_path command;
+
+	memset(&command, 0, sizeof(command));
+	command.header.locationId = locationId;
+	command.header.moduleId = TERRA_SST_DSP_DEFAULT_MODULE_ID;
+	command.header.commandId = TERRA_SST_SBA_SET_MEDIA_PATH;
+	command.header.length = sizeof(command.switchState);
+	command.switchState = enable ? TERRA_SST_PATH_ON : TERRA_SST_PATH_OFF;
+
+	return post_sst_blocking_command(TERRA_SST_IPC_CMD, taskId,
+		TERRA_SST_SBA_SET_MEDIA_PATH, &command, sizeof(command));
+}
+
+
+static status_t
+post_sst_gain_ipc(uint32 taskId, uint16 pathIndex)
+{
+	terra_sst_set_gain command;
+	uint16 locationId;
+
+	/*
+	    Linux addresses a gain module with path_index | instance_id. The
+	    software-mixer IDs use 0xff in the low byte for the default mixer
+	    cell and must not be reused here. Terra only configures gain instance
+	    zero, matching the three controls in the chtrt5650 UCM profile.
+	*/
+	if ((pathIndex & 0x00ff) != 0)
+		return B_BAD_VALUE;
+
+	locationId = pathIndex | TERRA_SST_GAIN_INSTANCE_ZERO;
+
+	memset(&command, 0, sizeof(command));
+	command.header.locationId = TERRA_SST_DSP_DEFAULT_LOCATION_ID;
+	command.header.moduleId = TERRA_SST_DSP_DEFAULT_MODULE_ID;
+	command.header.commandId = TERRA_SST_MMX_SET_GAIN;
+	command.header.length = sizeof(command) - sizeof(command.header);
+	command.gainCellCount = 1;
+	command.cell[0].locationId = locationId;
+	command.cell[0].moduleId = TERRA_SST_GAIN_MODULE_ID;
+	command.cell[0].left = TERRA_SST_GAIN_UNITY;
+	command.cell[0].right = TERRA_SST_GAIN_UNITY;
+	command.cell[0].rampDuration = TERRA_SST_GAIN_RAMP_DURATION;
+
+	return post_sst_blocking_command(TERRA_SST_IPC_SET_PARAMS, taskId,
+		TERRA_SST_MMX_SET_GAIN, &command, sizeof(command));
+}
+
+
+static status_t post_sst_playback_unroute_ipcs(void);
+
+
+static status_t
 post_sst_playback_route_ipcs(void)
+{
+	bool codecRouteOn = false;
+	bool mediaPathOn = false;
+	bool mediaRouteOn = false;
+	bool pcmPathOn = false;
+	status_t rollbackStatus;
+	status_t status;
+
+	/*
+	    Linux orders powered DAPM widgets by type. codec_out0 is an AIF
+	    widget, its software mixers follow, and the media paths are PGA
+	    widgets. Preserve those sequence classes here. The codec_out0 event
+	    sends the slot map immediately followed by its static gain.
+	*/
+	status = post_sst_ssp_slot_map_ipc();
+	if (status != B_OK)
+		goto failed;
+
+	status = post_sst_gain_ipc(TERRA_SST_TASK_ID_SBA,
+		TERRA_SST_PATH_INDEX_CODEC_OUT0);
+	if (status != B_OK)
+		goto failed;
+
+	mediaRouteOn = true;
+	status = post_sst_swm_route_ipc(TERRA_SST_TASK_ID_MMX,
+		TERRA_SST_SWM_OUT_MEDIA0, TERRA_SST_SWM_IN_MEDIA1, true);
+	if (status != B_OK)
+		goto failed;
+
+	codecRouteOn = true;
+	status = post_sst_swm_route_ipc(TERRA_SST_TASK_ID_SBA,
+		TERRA_SST_SWM_OUT_CODEC0, TERRA_SST_SWM_IN_PCM0, true);
+	if (status != B_OK)
+		goto failed;
+
+	mediaPathOn = true;
+	status = post_sst_media_path_ipc(TERRA_SST_TASK_ID_MMX,
+		TERRA_SST_SWM_OUT_MEDIA0, true);
+	if (status != B_OK)
+		goto failed;
+
+	pcmPathOn = true;
+	status = post_sst_media_path_ipc(TERRA_SST_TASK_ID_SBA,
+		TERRA_SST_SWM_IN_PCM0, true);
+	if (status != B_OK)
+		goto failed;
+
+	/*
+	    R52 sends a path's static module parameters from the same DAPM
+	    callback that powers the path. Keep the PCM0 gain adjacent to
+	    SET_MEDIA_PATH instead of postponing it until the graph is complete.
+	*/
+	status = post_sst_gain_ipc(TERRA_SST_TASK_ID_SBA,
+		TERRA_SST_PATH_INDEX_PCM0_IN);
+	if (status == B_OK)
+		return B_OK;
+
+failed:
+	rollbackStatus = B_OK;
+	if (pcmPathOn) {
+		rollbackStatus = post_sst_media_path_ipc(TERRA_SST_TASK_ID_SBA,
+			TERRA_SST_SWM_IN_PCM0, false);
+	}
+	if (mediaPathOn && rollbackStatus == B_OK) {
+		rollbackStatus = post_sst_media_path_ipc(TERRA_SST_TASK_ID_MMX,
+			TERRA_SST_SWM_OUT_MEDIA0, false);
+	}
+	if (codecRouteOn && rollbackStatus == B_OK) {
+		rollbackStatus = post_sst_swm_route_ipc(TERRA_SST_TASK_ID_SBA,
+			TERRA_SST_SWM_OUT_CODEC0, TERRA_SST_SWM_IN_PCM0, false);
+	}
+	if (mediaRouteOn && rollbackStatus == B_OK) {
+		rollbackStatus = post_sst_swm_route_ipc(TERRA_SST_TASK_ID_MMX,
+			TERRA_SST_SWM_OUT_MEDIA0, TERRA_SST_SWM_IN_MEDIA1, false);
+	}
+	if (rollbackStatus != B_OK)
+		sSstPlaybackRouted = true;
+	return status;
+}
+
+
+static status_t
+post_sst_playback_unroute_ipcs(void)
 {
 	status_t status;
 
-	status = post_sst_swm_route_ipc(TERRA_SST_TASK_ID_MMX,
-		TERRA_SST_SWM_OUT_MEDIA0, TERRA_SST_SWM_IN_MEDIA1);
+	/*
+	    Linux's DAPM down sequence powers PGA path widgets down before mixer
+	    widgets. The pcm0 input uses PRE_PMD, while media0 output uses
+	    POST_PMD, so PCM0 is disabled first. Mixer commands then remove the
+	    codec and media connections. codec_out0 has no power-down IPC.
+	*/
+	status = post_sst_media_path_ipc(TERRA_SST_TASK_ID_SBA,
+		TERRA_SST_SWM_IN_PCM0, false);
+	if (status != B_OK)
+		return status;
+
+	status = post_sst_media_path_ipc(TERRA_SST_TASK_ID_MMX,
+		TERRA_SST_SWM_OUT_MEDIA0, false);
 	if (status != B_OK)
 		return status;
 
 	status = post_sst_swm_route_ipc(TERRA_SST_TASK_ID_SBA,
-		TERRA_SST_SWM_OUT_CODEC0, TERRA_SST_SWM_IN_PCM0);
+		TERRA_SST_SWM_OUT_CODEC0, TERRA_SST_SWM_IN_PCM0, false);
 	if (status != B_OK)
 		return status;
 
-	return post_sst_swm_route_ipc(TERRA_SST_TASK_ID_SBA,
-		TERRA_SST_SWM_OUT_CODEC1, TERRA_SST_SWM_IN_PCM0);
+	return post_sst_swm_route_ipc(TERRA_SST_TASK_ID_MMX,
+		TERRA_SST_SWM_OUT_MEDIA0, TERRA_SST_SWM_IN_MEDIA1, false);
 }
 
 
@@ -2784,7 +4666,7 @@ fill_sst_pcm_codec_params(uint8* codecParams, size_t codecParamsSize)
 	memset(codecParams, 0, codecParamsSize);
 
 	codecParams[0] = 2;
-	codecParams[1] = 24;
+	codecParams[1] = 16;
 	codecParams[2] = 0;
 	codecParams[3] = 0;
 
@@ -2798,15 +4680,16 @@ fill_sst_pcm_codec_params(uint8* codecParams, size_t codecParamsSize)
 
 
 static void
-write_stream_test_sample(uint8* sample, int32 value)
+write_stream_test_sample(uint8* sample, int16 value)
 {
+	uint16 encoded;
+
 	if (sample == NULL)
 		return;
 
-	sample[0] = static_cast<uint8>(value & 0xff);
-	sample[1] = static_cast<uint8>((value >> 8) & 0xff);
-	sample[2] = static_cast<uint8>((value >> 16) & 0xff);
-	sample[3] = static_cast<uint8>((value >> 24) & 0xff);
+	encoded = static_cast<uint16>(value);
+	sample[0] = static_cast<uint8>(encoded & 0xff);
+	sample[1] = static_cast<uint8>(encoded >> 8);
 }
 
 
@@ -2821,14 +4704,14 @@ fill_stream_test_tone(void)
 		return;
 
 	/*
-	    The diagnostic stream is Linux-shaped S24_LE stereo at 48 kHz.
-	    ALSA's S24_LE transport uses a 32-bit little-endian container with
-	    24 significant sample bits, so each stereo frame is eight bytes.
+	    The diagnostic stream matches Linux's media-cpu-dai front end:
+	    S16_LE stereo at 48 kHz. The separate SSP backend expands that stream
+	    into four 24-bit wire slots inside firmware.
 
 	    Earlier bring-up intentionally filled this buffer with zeroes while
 	    proving the SST IPC path. That was useful for safety, but it also
-	    guaranteed silence even if the DSP and codec route were correct. This
-	    The square wave is generated with a small fixed-point phase counter.
+	    guaranteed silence even if the DSP and codec route were correct. The
+	    square wave is generated with a small fixed-point phase counter.
 	    This keeps the diagnostic free of floating point while still producing
 	    middle C closely enough for a microphone-side frequency detector.
 	*/
@@ -2838,13 +4721,16 @@ fill_stream_test_tone(void)
 	frames = TERRA_SST_TEST_PCM_BUFFER_SIZE / TERRA_SST_TEST_PCM_FRAME_BYTES;
 
 	for (uint32 frame = 0; frame < frames; frame++) {
-		int32 sample = phase < ((TERRA_SST_TEST_SAMPLE_RATE * 100) / 2)
+		int16 sample = phase < ((TERRA_SST_TEST_SAMPLE_RATE * 100) / 2)
 			? TERRA_SST_TEST_TONE_AMPLITUDE
 			: -TERRA_SST_TEST_TONE_AMPLITUDE;
-		uint8* output = buffer + (frame * TERRA_SST_TEST_PCM_FRAME_BYTES);
+		size_t frameOffset = static_cast<size_t>(frame)
+			* TERRA_SST_TEST_PCM_FRAME_BYTES;
+		uint8* output = buffer + frameOffset;
 
 		write_stream_test_sample(output, sample);
-		write_stream_test_sample(output + 4, sample);
+		write_stream_test_sample(output + TERRA_SST_TEST_PCM_SAMPLE_BYTES,
+			sample);
 
 		phase += TERRA_SST_TEST_TONE_HZ_X100;
 		if (phase >= TERRA_SST_TEST_SAMPLE_RATE * 100)
@@ -2853,48 +4739,157 @@ fill_stream_test_tone(void)
 }
 
 
+static void
+release_stream_buffer(void)
+{
+	if (sStreamTestArea >= B_OK && sStreamUserTeam >= B_OK)
+		vm_delete_area(sStreamUserTeam, sStreamTestArea, true);
+	if (sStreamKernelArea >= B_OK)
+		delete_area(sStreamKernelArea);
+
+	sStreamKernelArea = B_ERROR;
+	sStreamTestArea = B_ERROR;
+	sStreamUserTeam = -1;
+	sStreamUserBuffer = NULL;
+	sStreamTestBuffer = NULL;
+	sLastStreamBufferAddress = 0;
+	sLastStreamBufferSize = 0;
+	sLastStreamFragmentSize = 0;
+	sLastStreamTimestampAddress = 0;
+	sMultiAudioBuffersConfigured = false;
+	sPlaybackExchangePrimed = false;
+}
+
+
 static status_t
-prepare_stream_test_buffer(void)
+prepare_stream_test_buffer(bool diagnosticTone)
 {
 	physical_entry entry;
+	thread_info threadInfo;
 	int32 mapStatus;
+	team_id currentTeam;
 	status_t status;
 
+	/*
+	    Exact ChromiumOS R52 does not constrain the front-end period to 240
+	    frames. Haiku deliberately uses that geometry because it gives a
+	    bounded 5 ms multi_audio exchange. Linux's SST platform converts front
+	    end frames to bytes before filling snd_sst_alloc_mrfld.frag_size.
+	    At 48 kHz stereo S16_LE, each 240-frame period is 960 bytes.
+
+	    multi_audio requires the returned addresses to be valid in Media
+	    Server's team, while SST DMA requires a stable kernel mapping of the
+	    same physical pages.
+
+	    The kernel owns the contiguous area and explicitly clones its pages
+	    into the ioctl caller's team with vm_clone_area(). Device-manager
+	    callbacks cannot rely on create_area() choosing that team implicitly.
+	    The operation semaphore prevents owner close from deleting either
+	    mapping while a multi_audio request uses it.
+	*/
+	status = get_thread_info(find_thread(NULL), &threadInfo);
+	if (status != B_OK)
+		return status;
+	currentTeam = threadInfo.team;
+	sLastStreamAreaTeam = currentTeam;
 	if (sStreamTestArea >= B_OK) {
-		delete_area(sStreamTestArea);
-		sStreamTestArea = B_ERROR;
-		sStreamTestBuffer = NULL;
+		if (sStreamTestBuffer == NULL
+				|| sStreamUserBuffer == NULL
+				|| sStreamKernelArea < B_OK
+				|| sLastStreamBufferSize != TERRA_SST_TEST_PCM_BUFFER_SIZE
+				|| sLastStreamBufferAddress == 0) {
+			sLastStreamAreaStatus = B_BAD_VALUE;
+			return B_BAD_VALUE;
+		}
+
+		if (sStreamUserTeam != currentTeam)
+			return B_BUSY;
+
+		if (diagnosticTone)
+			fill_stream_test_tone();
+		MemoryBarrier();
+		sLastStreamAreaStatus = B_OK;
+		sLastStreamMapStatus = B_OK;
+		return B_OK;
 	}
 
+	sStreamUserBuffer = NULL;
 	sStreamTestBuffer = NULL;
-	sStreamTestArea = create_area("terra_sst_pcm_test",
+	sLastStreamUserVirtual = 0;
+	sLastStreamKernelVirtual = 0;
+	/*
+	    Device-manager control callbacks execute with the system team as the
+	    implicit area owner even when the ioctl originated in media_addon.
+	    create_area(B_ANY_ADDRESS) therefore produced a kernel address and made
+	    the add-on discard this device at B_MULTI_GET_BUFFERS.
+
+	    Allocate the physically contiguous DMA area in the kernel explicitly,
+	    then clone the same pages into the team that issued the ioctl. This is
+	    the team-aware form of the kernel/user shared-buffer model used by
+	    Haiku graphics and audio drivers.
+	*/
+	sStreamKernelArea = create_area("terra_sst_pcm_kernel",
 		&sStreamTestBuffer, B_ANY_KERNEL_ADDRESS,
-		TERRA_SST_TEST_PCM_BUFFER_SIZE, B_32_BIT_CONTIGUOUS,
+		TERRA_SST_TEST_PCM_AREA_SIZE, B_32_BIT_CONTIGUOUS,
 		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA);
+	sLastStreamKernelVirtual
+		= reinterpret_cast<addr_t>(sStreamTestBuffer);
+	if (sStreamKernelArea < B_OK) {
+		status = sStreamKernelArea;
+		sLastStreamAreaStatus = status;
+		release_stream_buffer();
+		return status;
+	}
+	if (sStreamTestBuffer == NULL
+			|| reinterpret_cast<addr_t>(sStreamTestBuffer)
+				< TERRA_KERNEL_BASE) {
+		sLastStreamAreaStatus = B_BAD_ADDRESS;
+		release_stream_buffer();
+		return B_BAD_ADDRESS;
+	}
+
+	sStreamUserTeam = currentTeam;
+	sStreamTestArea = vm_clone_area(currentTeam, "terra_sst_pcm_user",
+		&sStreamUserBuffer, B_ANY_ADDRESS, B_READ_AREA | B_WRITE_AREA,
+		TERRA_VM_SHARED_MAPPING, sStreamKernelArea, true);
+	sLastStreamUserVirtual
+		= reinterpret_cast<addr_t>(sStreamUserBuffer);
 	sLastStreamAreaStatus = sStreamTestArea < B_OK
 		? sStreamTestArea : B_OK;
-	if (sStreamTestArea < B_OK)
-		return sStreamTestArea;
+	if (sStreamTestArea < B_OK) {
+		status = sStreamTestArea;
+		release_stream_buffer();
+		return status;
+	}
+	if (sStreamUserBuffer == NULL
+			|| reinterpret_cast<addr_t>(sStreamUserBuffer)
+				>= TERRA_KERNEL_BASE) {
+		sLastStreamAreaStatus = B_BAD_ADDRESS;
+		release_stream_buffer();
+		return B_BAD_ADDRESS;
+	}
 
-	fill_stream_test_tone();
+	if (diagnosticTone)
+		fill_stream_test_tone();
+	else
+		memset(sStreamTestBuffer, 0, TERRA_SST_TEST_PCM_AREA_SIZE);
 
+	memset(&entry, 0, sizeof(entry));
 	mapStatus = get_memory_map(sStreamTestBuffer,
-		TERRA_SST_TEST_PCM_BUFFER_SIZE, &entry, 1);
+		TERRA_SST_TEST_PCM_AREA_SIZE, &entry, 1);
 	if (mapStatus < B_OK) {
 		status = mapStatus;
 		sLastStreamMapStatus = status;
-		delete_area(sStreamTestArea);
-		sStreamTestArea = B_ERROR;
-		sStreamTestBuffer = NULL;
+		release_stream_buffer();
 		return status;
 	}
 
-	if (entry.size < TERRA_SST_TEST_PCM_BUFFER_SIZE
-			|| entry.address > 0xffffffffULL) {
+	if (entry.address < B_PAGE_SIZE
+			|| entry.size < TERRA_SST_TEST_PCM_AREA_SIZE
+			|| entry.address > 0xffffffffULL
+				- (TERRA_SST_TEST_PCM_BUFFER_SIZE - 1)) {
 		sLastStreamMapStatus = B_BAD_VALUE;
-		delete_area(sStreamTestArea);
-		sStreamTestArea = B_ERROR;
-		sStreamTestBuffer = NULL;
+		release_stream_buffer();
 		return B_BAD_VALUE;
 	}
 
@@ -2906,6 +4901,7 @@ prepare_stream_test_buffer(void)
 		+ TERRA_SST_FW_TIMESTAMP_OFFSET
 		+ (TERRA_SST_STREAM_ID_MEDIA1_PLAYBACK
 			* TERRA_SST_FW_TIMESTAMP_SIZE);
+	MemoryBarrier();
 
 	return B_OK;
 }
@@ -2934,11 +4930,9 @@ fill_sst_alloc_stream_params(terra_sst_alloc_mrfld* params)
 static status_t
 post_sst_alloc_stream_ipc(void)
 {
-	area_id shimArea;
-	area_id mailboxArea;
 	volatile uint8* shim;
 	volatile uint32* mailbox;
-	terra_sst_ipc_dsp_header dspHeader;
+	terra_sst_ipc_dsp_header dspHeader = {};
 	terra_sst_alloc_mrfld allocParams;
 	uint8 ipcPayload[sizeof(terra_sst_ipc_dsp_header)
 		+ sizeof(terra_sst_alloc_mrfld)];
@@ -2946,7 +4940,12 @@ post_sst_alloc_stream_ipc(void)
 	uint32 payloadBytes;
 	status_t status;
 
-	status = prepare_stream_test_buffer();
+	if (sStreamAllocated || sStreamRunning)
+		return B_BUSY;
+	if (!sSstPlaybackRouted)
+		return B_NOT_ALLOWED;
+
+	status = prepare_stream_test_buffer(!sMultiAudioBuffersConfigured);
 	if (status != B_OK) {
 		sLastHostIpcStatus = status;
 		return status;
@@ -2973,27 +4972,28 @@ post_sst_alloc_stream_ipc(void)
 	sLastHostIpcPostAckIsrx = 0;
 	sLastHostIpcPostAckIpcd = 0;
 	sLastStreamAllocPayloadSize = sizeof(allocParams);
+	sLastStreamAllocResponseStatus = B_NO_INIT;
+	sLastStreamAllocResponseResult = 0xffff;
 
-	shimArea = map_volatile_physical_memory("terra_sst_alloc_ipc_shim",
-		TERRA_SST_LPE_HOST_BASE + TERRA_SST_SHIM_OFFSET,
-		TERRA_SST_SHIM_SIZE, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &shim);
-	if (shimArea < B_OK) {
-		sLastHostIpcStatus = shimArea;
-		return shimArea;
+	status = get_lpe_resource_mapping(TERRA_SST_SHIM_OFFSET,
+		TERRA_SST_SHIM_SIZE, &shim);
+	if (status != B_OK) {
+		sLastHostIpcStatus = status;
+		return status;
 	}
 
-	mailboxArea = map_volatile_physical_memory("terra_sst_alloc_ipc_mbox",
-		TERRA_SST_LPE_HOST_BASE + TERRA_SST_MBOX_OFFSET,
-		TERRA_SST_MBOX_SIZE, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &mailbox);
-	if (mailboxArea < B_OK) {
-		delete_area(shimArea);
-		sLastHostIpcStatus = mailboxArea;
-		return mailboxArea;
+	status = get_lpe_resource_mapping(TERRA_SST_MBOX_OFFSET,
+		TERRA_SST_MBOX_SIZE, &mailbox);
+	if (status != B_OK) {
+		sLastHostIpcStatus = status;
+		return status;
 	}
 
 	sLastHostIpcIpcxBefore =
 		*sst_mmio64(shim, TERRA_SST_SHIM_IPCX);
-	if ((sLastHostIpcIpcxBefore & TERRA_SST_IPC_BUSY) != 0) {
+	sLastHostIpcIpcd = *sst_mmio64(shim, TERRA_SST_SHIM_IPCD);
+	if ((sLastHostIpcIpcxBefore & TERRA_SST_IPC_BUSY) != 0
+			|| (sLastHostIpcIpcd & TERRA_SST_IPC_BUSY) != 0) {
 		status = B_BUSY;
 		goto out;
 	}
@@ -3015,6 +5015,13 @@ post_sst_alloc_stream_ipc(void)
 	sLastHostIpcIpcxPosted =
 		*sst_mmio64(shim, TERRA_SST_SHIM_IPCX);
 
+	/*
+	    Once IPCX is written, a lost or malformed response cannot prove that
+	    firmware rejected the ring. Treat the allocation as owned by the DSP
+	    so every later failure retains the pages until FREE or reset succeeds.
+	*/
+	sStreamAllocated = true;
+
 	for (uint32 poll = 0; poll < 100; poll++) {
 		snooze(10000);
 		sLastHostIpcIpcd =
@@ -3034,28 +5041,29 @@ post_sst_alloc_stream_ipc(void)
 		goto out;
 	}
 
-	if ((sLastHostIpcIpcd & TERRA_SST_IPC_LARGE) != 0) {
-		volatile const uint32* receiveMailbox;
 
-		receiveMailbox = mailbox
-			+ (TERRA_SST_MBOX_RECV_OFFSET / sizeof(uint32));
-		for (uint32 i = 0; i < 8; i++)
-			sLastHostIpcMboxWords[i] = receiveMailbox[i];
-
-		sLastHostIpcMboxStatus = B_OK;
-	}
+	sLastHostIpcMboxStatus = read_sst_response_mailbox(mailbox,
+		sLastHostIpcIpcd, sLastHostIpcMboxWords,
+		sizeof(sLastHostIpcMboxWords) / sizeof(sLastHostIpcMboxWords[0]));
 
 	ack_sst_dsp_to_host_ipc(shim, sLastHostIpcIpcd,
 		*sst_mmio64(shim, TERRA_SST_SHIM_IMRX),
 		&sLastHostIpcAckIsrx, &sLastHostIpcAckIpcd,
 		&sLastHostIpcAckImrx, &sLastHostIpcPostAckIsrx,
 		&sLastHostIpcPostAckIpcd);
-	status = B_OK;
-
+	status = sLastHostIpcMboxStatus;
+	if (status == B_OK)
+		status = sst_ipc_response_status(sLastHostIpcIpcd,
+			TERRA_SST_IPC_CMD);
+	if (status == B_OK) {
+		status = sst_alloc_response_status(sLastHostIpcIpcd,
+			sLastHostIpcMboxWords,
+			sizeof(sLastHostIpcMboxWords)
+				/ sizeof(sLastHostIpcMboxWords[0]),
+			&sLastStreamAllocResponseResult);
+		sLastStreamAllocResponseStatus = status;
+	}
 out:
-	delete_area(mailboxArea);
-	delete_area(shimArea);
-
 	sLastHostIpcStatus = status;
 	return status;
 }
@@ -3064,17 +5072,25 @@ out:
 static status_t
 post_sst_start_stream_ipc(void)
 {
-	area_id shimArea;
-	area_id mailboxArea;
 	volatile uint8* shim;
 	volatile uint32* mailbox;
-	terra_sst_ipc_dsp_header dspHeader;
+	terra_sst_ipc_dsp_header dspHeader = {};
 	uint16 startData = 0;
 	uint8 ipcPayload[12];
 	uint64 header;
-	uint64 imrxBeforeStart;
+	uint64 ipcxAfter;
 	uint32 payloadBytes;
 	status_t status = B_OK;
+
+	if (!sStreamAllocated)
+		return B_NOT_ALLOWED;
+	if (sStreamRunning)
+		return B_BUSY;
+	if (!sSstInterruptInstalled) {
+		status_t interruptStatus = ensure_sst_interrupt_ready();
+		if (interruptStatus != B_OK)
+			return interruptStatus;
+	}
 
 	sLastHostIpcStatus = B_BUSY;
 	sLastHostIpcMessage = TERRA_SST_IPC_CMD;
@@ -3095,39 +5111,28 @@ post_sst_start_stream_ipc(void)
 	sLastHostIpcPostAckIsrx = 0;
 	sLastHostIpcPostAckIpcd = 0;
 
-	shimArea = map_volatile_physical_memory("terra_sst_start_ipc_shim",
-		TERRA_SST_LPE_HOST_BASE + TERRA_SST_SHIM_OFFSET,
-		TERRA_SST_SHIM_SIZE, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &shim);
-	if (shimArea < B_OK) {
-		sLastHostIpcStatus = shimArea;
-		return shimArea;
+	status = get_lpe_resource_mapping(TERRA_SST_SHIM_OFFSET,
+		TERRA_SST_SHIM_SIZE, &shim);
+	if (status != B_OK) {
+		sLastHostIpcStatus = status;
+		return status;
 	}
 
-	mailboxArea = map_volatile_physical_memory("terra_sst_start_ipc_mbox",
-		TERRA_SST_LPE_HOST_BASE + TERRA_SST_MBOX_OFFSET,
-		TERRA_SST_MBOX_SIZE, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &mailbox);
-	if (mailboxArea < B_OK) {
-		delete_area(shimArea);
-		sLastHostIpcStatus = mailboxArea;
-		return mailboxArea;
+	status = get_lpe_resource_mapping(TERRA_SST_MBOX_OFFSET,
+		TERRA_SST_MBOX_SIZE, &mailbox);
+	if (status != B_OK) {
+		sLastHostIpcStatus = status;
+		return status;
 	}
 
 	sLastHostIpcIpcxBefore =
 		*sst_mmio64(shim, TERRA_SST_SHIM_IPCX);
-	if ((sLastHostIpcIpcxBefore & TERRA_SST_IPC_BUSY) != 0) {
+	sLastHostIpcIpcd = *sst_mmio64(shim, TERRA_SST_SHIM_IPCD);
+	if ((sLastHostIpcIpcxBefore & TERRA_SST_IPC_BUSY) != 0
+			|| (sLastHostIpcIpcd & TERRA_SST_IPC_BUSY) != 0) {
 		status = B_BUSY;
 		goto out;
 	}
-
-	/*
-	    Routed playback can generate periodic DSP-to-host IPCs as soon as the
-	    stream starts. Until this driver installs a real interrupt handler,
-	    keep the busy interrupt masked and poll/ack manually. This avoids an
-	    interrupt storm while still letting us observe firmware events.
-	*/
-	imrxBeforeStart = *sst_mmio64(shim, TERRA_SST_SHIM_IMRX);
-	*sst_mmio64(shim, TERRA_SST_SHIM_IMRX)
-		= imrxBeforeStart | TERRA_SST_ISRX_BUSY_INTERRUPT;
 
 	fill_sst_dsp_header(&dspHeader, TERRA_SST_IPC_IA_START_STREAM_MRFLD,
 		TERRA_SST_PIPE_MEDIA1_IN, sizeof(startData));
@@ -3141,56 +5146,168 @@ post_sst_start_stream_ipc(void)
 
 	header = build_sst_ipc_header(TERRA_SST_IPC_CMD, TERRA_SST_TASK_ID_MEDIA,
 		TERRA_SST_IPC_PRIVATE_ID_DIAGNOSTIC, payloadBytes, false);
+	reset_playback_interrupt_state();
 	mask_sst_busy_interrupt(shim);
 	*sst_mmio64(shim, TERRA_SST_SHIM_IPCX) = header;
 	sLastHostIpcIpcxPosted =
 		*sst_mmio64(shim, TERRA_SST_SHIM_IPCX);
+	ipcxAfter = sLastHostIpcIpcxPosted;
 
 	/*
-	    Linux posts START_STREAM_MRFLD synchronously and does not request a
-	    command response. Poll briefly anyway so we can observe immediate
-	    asynchronous firmware events such as period elapsed or underrun.
+	    START has no response. Once posted, firmware may be running even if
+	    host-side IPCX polling later times out. Publish the conservative state
+	    while busy is masked so cleanup always sends DROP before FREE.
+	*/
+	sStreamRunning = true;
+
+	/*
+	    START_STREAM_MRFLD does not request a command response. Firmware
+	    consumes IPCX and then reports playback progress asynchronously through
+	    IPCD. Keep DSP-to-host busy masked until the bookkeeping state is ready;
+	    otherwise the first period interrupt can race stream initialization.
 	*/
 	for (uint32 poll = 0; poll < 100; poll++) {
 		snooze(10000);
-		sLastHostIpcIpcd =
-			*sst_mmio64(shim, TERRA_SST_SHIM_IPCD);
-		sLastHostIpcIsrx =
-			*sst_mmio64(shim, TERRA_SST_SHIM_ISRX);
-		sLastHostIpcIsrd =
-			*sst_mmio64(shim, TERRA_SST_SHIM_ISRD);
+		ipcxAfter = *sst_mmio64(shim, TERRA_SST_SHIM_IPCX);
 		sLastHostIpcPolls = poll + 1;
 
-		if ((sLastHostIpcIpcd & TERRA_SST_IPC_BUSY) == 0)
-			continue;
+		if ((ipcxAfter & TERRA_SST_IPC_BUSY) == 0)
+			break;
+	}
 
-		if ((sLastHostIpcIpcd & TERRA_SST_IPC_LARGE) != 0) {
-			volatile const uint32* receiveMailbox;
+	sLastHostIpcIpcd = *sst_mmio64(shim, TERRA_SST_SHIM_IPCD);
+	sLastHostIpcIsrx = *sst_mmio64(shim, TERRA_SST_SHIM_ISRX);
+	sLastHostIpcIsrd = *sst_mmio64(shim, TERRA_SST_SHIM_ISRD);
 
-			receiveMailbox = mailbox
-				+ (TERRA_SST_MBOX_RECV_OFFSET / sizeof(uint32));
-			for (uint32 i = 0; i < 8; i++)
-				sLastHostIpcMboxWords[i] = receiveMailbox[i];
-
-			sLastHostIpcMboxStatus = B_OK;
-		}
-
-		ack_sst_dsp_to_host_ipc(shim, sLastHostIpcIpcd,
-			*sst_mmio64(shim, TERRA_SST_SHIM_IMRX)
-				| TERRA_SST_ISRX_BUSY_INTERRUPT,
-			&sLastHostIpcAckIsrx, &sLastHostIpcAckIpcd,
-			&sLastHostIpcAckImrx, &sLastHostIpcPostAckIsrx,
-			&sLastHostIpcPostAckIpcd);
-
-		*sst_mmio64(shim, TERRA_SST_SHIM_IMRX)
-			= sLastHostIpcAckImrx | TERRA_SST_ISRX_BUSY_INTERRUPT;
+	if ((ipcxAfter & TERRA_SST_IPC_BUSY) != 0) {
+		status = B_TIMED_OUT;
+	} else {
+		unmask_sst_busy_interrupt(shim);
 	}
 
 out:
-	delete_area(mailboxArea);
-	delete_area(shimArea);
-
 	sLastHostIpcStatus = status;
+	return status;
+}
+
+
+static status_t
+post_sst_drop_stream_ipc(void)
+{
+	volatile uint8* shim;
+	volatile uint32* mailbox;
+	terra_sst_ipc_dsp_header dspHeader = {};
+	uint64 header;
+	uint64 ipcxAfter;
+	uint64 pendingIpcd;
+	uint64 discardedAckIsrx;
+	uint64 discardedAckIpcd;
+	uint64 discardedAckImrx;
+	uint64 discardedPostAckIsrx;
+	uint64 discardedPostAckIpcd;
+	uint32 payloadBytes;
+	status_t status = B_OK;
+
+	if (!sStreamRunning)
+		return B_OK;
+
+	status = get_lpe_resource_mapping(TERRA_SST_SHIM_OFFSET,
+		TERRA_SST_SHIM_SIZE, &shim);
+	if (status != B_OK)
+		return status;
+
+	status = get_lpe_resource_mapping(TERRA_SST_MBOX_OFFSET,
+		TERRA_SST_MBOX_SIZE, &mailbox);
+	if (status != B_OK)
+		return status;
+
+	mask_sst_busy_interrupt(shim);
+	pendingIpcd = *sst_mmio64(shim, TERRA_SST_SHIM_IPCD);
+	if ((pendingIpcd & TERRA_SST_IPC_BUSY) != 0) {
+		/*
+		    A final period notification can already be latched when Media
+		    Server asks us to stop. It is no longer useful, but it must be
+		    acknowledged before the command mailbox is reused.
+		*/
+		ack_sst_dsp_to_host_ipc(shim, pendingIpcd,
+			*sst_mmio64(shim, TERRA_SST_SHIM_IMRX),
+			&discardedAckIsrx, &discardedAckIpcd, &discardedAckImrx,
+			&discardedPostAckIsrx, &discardedPostAckIpcd);
+	}
+
+	ipcxAfter = *sst_mmio64(shim, TERRA_SST_SHIM_IPCX);
+	if ((ipcxAfter & TERRA_SST_IPC_BUSY) != 0) {
+		status = B_BUSY;
+		goto out;
+	}
+
+	fill_sst_dsp_header(&dspHeader, TERRA_SST_IPC_IA_DROP_STREAM_MRFLD,
+		TERRA_SST_PIPE_MEDIA1_IN, 0);
+	payloadBytes = sizeof(dspHeader);
+	write_mailbox_payload(mailbox, TERRA_SST_MBOX_SEND_OFFSET, &dspHeader,
+		payloadBytes);
+
+	header = build_sst_ipc_header(TERRA_SST_IPC_CMD, TERRA_SST_TASK_ID_MEDIA,
+		TERRA_SST_IPC_PRIVATE_ID_DIAGNOSTIC, payloadBytes, false);
+	*sst_mmio64(shim, TERRA_SST_SHIM_IPCX) = header;
+
+	for (uint32 poll = 0; poll < 100; poll++) {
+		snooze(10000);
+		ipcxAfter = *sst_mmio64(shim, TERRA_SST_SHIM_IPCX);
+		if ((ipcxAfter & TERRA_SST_IPC_BUSY) == 0)
+			break;
+	}
+
+	if ((ipcxAfter & TERRA_SST_IPC_BUSY) != 0) {
+		status = B_TIMED_OUT;
+		goto out;
+	}
+
+	/*
+	    Firmware can latch one final period notification between the initial
+	    mailbox drain and completion of DROP. Consume it while busy remains
+	    masked so the following FREE command cannot mistake an asynchronous
+	    notification for its response.
+	*/
+	pendingIpcd = *sst_mmio64(shim, TERRA_SST_SHIM_IPCD);
+	if ((pendingIpcd & TERRA_SST_IPC_BUSY) != 0) {
+		ack_sst_dsp_to_host_ipc(shim, pendingIpcd,
+			*sst_mmio64(shim, TERRA_SST_SHIM_IMRX),
+			&discardedAckIsrx, &discardedAckIpcd, &discardedAckImrx,
+			&discardedPostAckIsrx, &discardedPostAckIpcd);
+	}
+
+	sStreamRunning = false;
+	reset_playback_interrupt_state();
+
+out:
+	return status;
+}
+
+
+static status_t
+post_sst_free_stream_ipc(void)
+{
+	terra_sst_ipc_dsp_header dspHeader = {};
+	status_t status;
+
+	if (!sStreamAllocated)
+		return B_OK;
+	if (sStreamRunning)
+		return B_BUSY;
+
+	/*
+	    R52 FREE is a large IPC containing only the eight-byte DSP header.
+	    It is blocking and response-required. No stream-data word follows it.
+	*/
+	fill_sst_dsp_header(&dspHeader, TERRA_SST_IPC_IA_FREE_STREAM_MRFLD,
+		TERRA_SST_PIPE_MEDIA1_IN, 0);
+	status = post_sst_blocking_command(TERRA_SST_IPC_CMD,
+		TERRA_SST_TASK_ID_MEDIA, TERRA_SST_IPC_IA_FREE_STREAM_MRFLD,
+		&dspHeader, sizeof(dspHeader));
+	sLastHostIpcPipe = TERRA_SST_PIPE_MEDIA1_IN;
+	if (status == B_OK)
+		sStreamAllocated = false;
 	return status;
 }
 
@@ -3200,9 +5317,6 @@ copy_sst_firmware_image(const uint8* firmware, size_t firmwareSize,
 	uint32 copyFlags, uint32 selectedBlock, uint32 byteLimit,
 	uint32 byteOffset)
 {
-	uint32 fileSize;
-	uint32 moduleCount;
-	size_t cursor;
 	uint64 iramBytes = 0;
 	uint64 dramBytes = 0;
 	uint64 ddrBytes = 0;
@@ -3215,15 +5329,42 @@ copy_sst_firmware_image(const uint8* firmware, size_t firmwareSize,
 	bool sessionCopy;
 	bool safeImage;
 	bool headerOnly;
+	uint32 postBootFlags;
+
+	/*
+	    Production firmware interface
+
+	    The selected-block, map-only, reset-only, and post-boot write modes
+	    belong to the historical crash-boundary campaign. Playback needs only
+	    parser validation and the complete guarded Linux-format load. Refuse
+	    every other write request before resource validation, reset, or MMIO.
+	*/
+	if (copyFlags != TERRA_SST_COPY_FLAG_DRY_RUN
+			&& copyFlags != TERRA_SST_COPY_FLAG_SAFE_LOAD) {
+		return B_NOT_ALLOWED;
+	}
+	if (selectedBlock != 0xffffffffU || byteLimit != 0xffffffffU
+			|| byteOffset != 0) {
+		return B_BAD_VALUE;
+	}
+	if (firmware == NULL)
+		return B_BAD_VALUE;
 
 	/*
 	    Header-only operations: commands that should only be sent after
 	    the firmware is already loaded and running.
 	*/
-	headerOnly = (copyFlags & (TERRA_SST_COPY_FLAG_CONFIGURE_SSP
-		| TERRA_SST_COPY_FLAG_ROUTE_PLAYBACK
-		| TERRA_SST_COPY_FLAG_ALLOC_STREAM
-		| TERRA_SST_COPY_FLAG_START_STREAM)) != 0;
+	postBootFlags = copyFlags & TERRA_SST_COPY_FLAG_POST_BOOT;
+	headerOnly = postBootFlags != 0 && copyFlags == postBootFlags;
+
+	/*
+	    Firmware loading and post-boot mailbox commands are separate
+	    transactions. Combining them used to make the request look header-only,
+	    silently discard the firmware payload, and execute only the first set
+	    flag. Reject the mixed form so each stage has an unambiguous lifetime.
+	*/
+	if (postBootFlags != 0 && !headerOnly)
+		return B_BAD_VALUE;
 
 	if (headerOnly) {
 		/*
@@ -3231,7 +5372,11 @@ copy_sst_firmware_image(const uint8* firmware, size_t firmwareSize,
 		    They may only run after a previous request has successfully
 		    started the DSP and acknowledged init IPC.
 		*/
-		if (firmwareSize != 0 || selectedBlock != 0xffffffff
+		/* The production entry gate currently forbids this historical path.
+		   Retain its input guard while the old diagnostic implementation exists. */
+		// cppcheck-suppress knownConditionTrueFalse
+		if (firmware != NULL || firmwareSize != 0
+				|| selectedBlock != 0xffffffff
 				|| byteLimit != 0xffffffff || byteOffset != 0) {
 			return B_BAD_VALUE;
 		}
@@ -3243,32 +5388,93 @@ copy_sst_firmware_image(const uint8* firmware, size_t firmwareSize,
 		sLastFirmwareSelectedBlock = selectedBlock;
 		sLastFirmwareCopyStatus = B_OK;
 
-		if ((copyFlags & TERRA_SST_COPY_FLAG_CONFIGURE_SSP) != 0) {
+		if ((copyFlags & TERRA_SST_COPY_FLAG_CONFIGURE_SSP) != 0
+				&& !sSstSspConfigured) {
 			status = post_sst_configure_ssp_ipc();
-			if (status == B_OK)
-				sSstRuntimeState = TERRA_SST_STATE_SSP_CONFIGURED;
-			return status;
+			if (status != B_OK)
+				goto post_boot_failed;
+
+			sSstSspConfigured = true;
+			sSstRuntimeState = TERRA_SST_STATE_SSP_CONFIGURED;
 		}
 
-		if ((copyFlags & TERRA_SST_COPY_FLAG_ROUTE_PLAYBACK) != 0)
-			return post_sst_playback_route_ipcs();
+		if ((copyFlags & TERRA_SST_COPY_FLAG_ROUTE_PLAYBACK) != 0
+				&& !sSstPlaybackRouted) {
+			if (!sSstSspConfigured) {
+				status = B_NOT_ALLOWED;
+				goto post_boot_failed;
+			}
 
-		if ((copyFlags & TERRA_SST_COPY_FLAG_ALLOC_STREAM) != 0)
-			return post_sst_alloc_stream_ipc();
+			status = post_sst_playback_route_ipcs();
+			if (status != B_OK)
+				goto post_boot_failed;
 
-		if ((copyFlags & TERRA_SST_COPY_FLAG_START_STREAM) != 0)
-			return post_sst_start_stream_ipc();
+			sSstPlaybackRouted = true;
+		}
 
+		if ((copyFlags & TERRA_SST_COPY_FLAG_ALLOC_STREAM) != 0
+				&& !sStreamAllocated) {
+			status = post_sst_alloc_stream_ipc();
+			if (status != B_OK)
+				goto post_boot_failed;
+		}
+
+		if ((copyFlags & TERRA_SST_COPY_FLAG_START_STREAM) != 0
+				&& !sStreamRunning) {
+			status = post_sst_start_stream_ipc();
+			if (status != B_OK)
+				goto post_boot_failed;
+		}
+
+		if ((copyFlags & TERRA_SST_COPY_FLAG_START_STREAM) != 0) {
+			status = ensure_sst_interrupt_ready();
+			if (status != B_OK)
+				goto post_boot_failed;
+		}
+
+		sLastFirmwareCopyStatus = B_OK;
 		return B_OK;
-	}
 
-	if (firmware == NULL)
-		return B_BAD_VALUE;
+post_boot_failed:
+		sLastFirmwareCopyStatus = status;
+		return status;
+	}
 
 	dryRun = (copyFlags & TERRA_SST_COPY_FLAG_DRY_RUN) != 0;
 	linuxLoad = (copyFlags & TERRA_SST_COPY_FLAG_LINUX_LOAD) != 0;
 	sessionCopy = (copyFlags & TERRA_SST_COPY_FLAG_SESSION_COPY) != 0;
 	safeImage = (copyFlags & TERRA_SST_COPY_FLAG_SAFE_IMAGE) != 0;
+
+	/*
+	    Parser-only validation must be incapable of reaching hardware.
+	    Requiring the dry-run flag by itself also prevents future action flags
+	    from accidentally falling through to the reset, start, or IPC paths.
+	*/
+	if (dryRun
+			&& (copyFlags != TERRA_SST_COPY_FLAG_DRY_RUN
+				|| selectedBlock != 0xffffffff
+				|| byteLimit != 0xffffffff || byteOffset != 0)) {
+		return B_BAD_VALUE;
+	}
+
+	/*
+	    Raw DRAM/DDR mapping safety
+
+	    The 2026-07-22 KDL was first attributed to physical DRAM mapping, but
+	    its stack later proved that set_resource_snapshot() took a write
+	    spinlock with interrupts enabled. That locking bug is fixed in the LPE
+	    owner. Broad firmware memory is enabled only for Linux-shaped or
+	    explicitly guarded image transactions after validating the exact
+	    ACPI-owned LPE and firmware resources. Experimental selected mappings
+	    remain subject to the conservative bring-up restrictions.
+	*/
+	if (!dryRun && (copyFlags
+			& (TERRA_SST_COPY_FLAG_DRAM | TERRA_SST_COPY_FLAG_DDR)) != 0) {
+		if ((!linuxLoad && !safeImage)
+				|| validate_owned_lpe_resources(NULL) != B_OK) {
+			return B_NOT_ALLOWED;
+		}
+	}
 
 	if ((copyFlags & ~TERRA_SST_COPY_FLAG_VALID) != 0
 			|| ((copyFlags & TERRA_SST_COPY_FLAG_ALL) == 0
@@ -3330,6 +5536,28 @@ copy_sst_firmware_image(const uint8* firmware, size_t firmwareSize,
 		return B_BAD_VALUE;
 	}
 
+	if (linuxLoad
+			&& (copyFlags & TERRA_SST_COPY_FLAG_START_AFTER) != 0
+			&& selectedBlock != 0xffffffff) {
+		return B_BAD_VALUE;
+	}
+
+	/*
+	    Broad all-block Linux copy sequences are still unsafe in this
+	    Haiku-owned path. Keep this refusal to match the proven recovery
+	    behavior: use selected-block or selected-range write steps after
+	    validating each target region, or use the guarded Terra request whose
+	    SAFE_IMAGE flag authorizes the exact proven Linux word-copy sequence.
+	    That guarded Linux sequence must not inspect or rewrite payload blocks.
+	*/
+	if (!dryRun && !safeImage && (copyFlags & TERRA_SST_COPY_FLAG_LINUX_LOAD) != 0
+			&& selectedBlock == 0xffffffff
+			&& (copyFlags & TERRA_SST_COPY_FLAG_MAP_ONLY) == 0
+			&& byteLimit == 0xffffffffU
+			&& byteOffset == 0) {
+		return B_NOT_ALLOWED;
+	}
+
 	if (safeImage
 			&& (byteLimit != 0xffffffff
 				|| byteOffset != 0
@@ -3339,7 +5567,6 @@ copy_sst_firmware_image(const uint8* firmware, size_t firmwareSize,
 				|| (copyFlags & TERRA_SST_COPY_FLAG_SESSION_COPY) != 0
 				|| (copyFlags & TERRA_SST_COPY_FLAG_MAP_ONLY) != 0
 				|| (copyFlags & TERRA_SST_COPY_FLAG_DRY_RUN) != 0
-				|| (copyFlags & TERRA_SST_COPY_FLAG_START_AFTER) != 0
 				|| (copyFlags & TERRA_SST_COPY_FLAG_IPC_VERSION) != 0
 				|| (copyFlags & TERRA_SST_COPY_FLAG_ALLOC_STREAM) != 0
 				|| (copyFlags & TERRA_SST_COPY_FLAG_START_STREAM) != 0
@@ -3365,15 +5592,15 @@ copy_sst_firmware_image(const uint8* firmware, size_t firmwareSize,
 	}
 
 	/*
-	    Broad hardware-copy modes are not safe on Terra yet. Selected block 15
-	    and selected DRAM blocks gave useful evidence, but broad copy-only
-	    Linux-load still reaches KDL before the DSP is even started. Keep the
-	    broad parser and map-only paths available, but require a selected block
-	    for any operation that writes SST memory.
+	    Keep experimental broad-copy modes selected-block-only. The real
+	    Linux-load transaction is the exception because it has already passed
+	    exact ACPI-owner validation above and must copy the complete image
+	    before releasing DSP reset.
 	*/
 	if (!dryRun
 			&& (copyFlags & TERRA_SST_COPY_FLAG_MAP_ONLY) == 0
 			&& !safeImage
+			&& !linuxLoad
 			&& selectedBlock == 0xffffffff
 			&& (copyFlags & TERRA_SST_COPY_FLAG_ALL) != 0) {
 		return B_NOT_ALLOWED;
@@ -3421,38 +5648,14 @@ copy_sst_firmware_image(const uint8* firmware, size_t firmwareSize,
 		return status;
 	}
 
-	if (firmwareSize != TERRASOUND_EXPECTED_FW_SIZE)
-		return B_BAD_VALUE;
-
-	if (firmwareSize < sizeof(terra_sst_fw_header))
-		return B_BAD_VALUE;
-
-	if (memcmp(firmware, TERRA_SST_FW_SIGNATURE, 4) != 0)
-		return B_BAD_VALUE;
-
-	status = read_firmware_uint32_le(firmware, firmwareSize, 4,
-		&fileSize);
-	if (status != B_OK)
-		return status;
-
-	status = read_firmware_uint32_le(firmware, firmwareSize, 8,
-		&moduleCount);
-	if (status != B_OK)
-		return status;
-
-	if (firmwareSize != static_cast<size_t>(fileSize)
-			+ sizeof(terra_sst_fw_header)) {
-		return B_BAD_VALUE;
-	}
-
 	/*
-	    The Linux reference path maps firmware memory during ACPI probe, but
-	    that is only safe after the OS has attached to the 808622A8 LPE device.
-	    This diagnostic driver still publishes from the codec side and uses
-	    explicit legacy writes for bring-up. Keep linux-load on the proven
-	    per-block mapping path until LPEA is a real Haiku-owned driver node.
+	    Linux builds its firmware memcpy list before resetting the DSP, then
+	    consumes that list without parsing firmware headers again. The fixed
+	    Terra plan above serves the same purpose. The ACPI owner has already
+	    established Linux-shaped lifetime mappings for every SST resource.
+	    After reset, this request copies complete dwords from its kernel-owned
+	    firmware buffer through those stable mappings.
 	*/
-
 	if (!dryRun && (copyFlags & TERRA_SST_COPY_FLAG_RESET_FIRST) != 0) {
 		status = reset_sst_dsp_for_firmware_copy();
 		if (status != B_OK)
@@ -3461,179 +5664,146 @@ copy_sst_firmware_image(const uint8* firmware, size_t firmwareSize,
 		sSstRuntimeState = TERRA_SST_STATE_RESET;
 	}
 
-	cursor = sizeof(terra_sst_fw_header);
-	for (uint32 moduleIndex = 0; moduleIndex < moduleCount;
-			moduleIndex++) {
-		uint32 moduleSize;
-		uint32 moduleBlocks;
-		size_t modulePayloadStart;
-		size_t moduleEnd;
-		size_t blockCursor;
+	for (uint32 planIndex = 0; planIndex < sFirmwareCopyPlanCount;
+			planIndex++) {
+		const terra_sst_firmware_plan_entry* entry
+			= &sFirmwareCopyPlan[planIndex];
+		uint32 copiedBlockOffset;
+		uint32 copiedBlockSize;
+		uint32 copiedBlockEnd;
+		size_t copiedSourceOffset;
+		bool zeroFill;
 
-		if (sizeof(terra_sst_module_header) > firmwareSize
-				|| cursor > firmwareSize
-					- sizeof(terra_sst_module_header)) {
-			return B_BAD_VALUE;
+		if (safeImage && selectedBlock != 0xffffffff
+				&& entry->blockIndex > selectedBlock) {
+			continue;
 		}
-		modulePayloadStart = cursor + sizeof(terra_sst_module_header);
 
-		status = read_firmware_uint32_le(firmware, firmwareSize,
-			cursor + 4, &moduleSize);
-		if (status != B_OK)
-			return status;
-
-		status = read_firmware_uint32_le(firmware, firmwareSize,
-			cursor + 8, &moduleBlocks);
-		if (status != B_OK)
-			return status;
-
-		if (moduleSize > firmwareSize
-				|| modulePayloadStart > firmwareSize - moduleSize) {
-			return B_BAD_VALUE;
+		if (!safeImage && selectedBlock != 0xffffffff
+				&& entry->blockIndex != selectedBlock) {
+			continue;
 		}
-		moduleEnd = modulePayloadStart + moduleSize;
 
-		blockCursor = modulePayloadStart;
-		for (uint32 blockIndex = 0; blockIndex < moduleBlocks;
-				blockIndex++) {
-			uint32 blockType;
-			uint32 blockSize;
-			uint32 blockRamOffset;
-			size_t payloadStart;
-			size_t payloadEnd;
+		/*
+		    Custom-info blocks carry firmware metadata rather than a RAM
+		    destination. Their offset is the 0xffffffff sentinel, so it must
+		    not participate in copy-range arithmetic during parser-only
+		    validation.
+		*/
+		if (entry->blockType == TERRA_SST_RAM_CUSTOM_INFO)
+			continue;
 
-			if (sizeof(terra_sst_block_info) > moduleEnd
-					|| blockCursor > moduleEnd
-						- sizeof(terra_sst_block_info)) {
-				return B_BAD_VALUE;
-			}
-			payloadStart = blockCursor + sizeof(terra_sst_block_info);
+		if (!dryRun
+				&& !should_copy_firmware_block(entry->blockType, copyFlags)) {
+			continue;
+		}
 
-			status = read_firmware_uint32_le(firmware, firmwareSize,
-				blockCursor, &blockType);
-			if (status != B_OK)
-				return status;
+		sLastFirmwareModuleIndex = entry->moduleIndex;
+		sLastFirmwareBlockIndex = entry->blockIndex;
+		sLastFirmwareBlockType = entry->blockType;
+		sLastFirmwareBlockOffset = entry->ramOffset;
+		sLastFirmwareBlockSize = entry->size;
 
-			status = read_firmware_uint32_le(firmware, firmwareSize,
-				blockCursor + 4, &blockSize);
-			if (status != B_OK)
-				return status;
+		copiedBlockOffset = entry->ramOffset;
+		copiedBlockSize = entry->size;
+		copiedSourceOffset = entry->sourceOffset;
+		zeroFill = false;
 
-			status = read_firmware_uint32_le(firmware, firmwareSize,
-				blockCursor + 8, &blockRamOffset);
-			if (status != B_OK)
-				return status;
-
-			if (blockSize > moduleEnd
-					|| payloadStart > moduleEnd - blockSize) {
-				return B_BAD_VALUE;
-			}
-			payloadEnd = payloadStart + blockSize;
-
-			if (safeImage && selectedBlock != 0xffffffff
-					&& blockIndex > selectedBlock) {
-				blockCursor = payloadEnd;
-				continue;
-			}
-
-			if (!safeImage && selectedBlock != 0xffffffff
-					&& blockIndex != selectedBlock) {
-				blockCursor = payloadEnd;
-				continue;
-			}
-
-			if (!dryRun && !should_copy_firmware_block(blockType, copyFlags)) {
-				blockCursor = payloadEnd;
-				continue;
-			}
-
-			sLastFirmwareModuleIndex = moduleIndex;
-			sLastFirmwareBlockIndex = blockIndex;
-			sLastFirmwareBlockType = blockType;
-			sLastFirmwareBlockOffset = blockRamOffset;
-			sLastFirmwareBlockSize = blockSize;
-
-			uint32 copiedBlockOffset = blockRamOffset;
-			uint32 copiedBlockSize = blockSize;
-			bool zeroFill = false;
-			uint32 zeroFillWriteSize = copiedBlockSize;
-			if (!dryRun && !linuxLoad) {
+		if (!dryRun) {
+			if (linuxLoad) {
+				/*
+				    Match Linux __iowrite32_copy(): only complete dwords
+				    contribute to the hardware copy and accounting.
+				*/
+				copiedBlockSize &= ~TERRA_SST_MMIO_WORD_MASK;
+			} else {
 				uint32 windowOffset;
-				size_t windowSourceOffset;
 
-				status = get_firmware_copy_window(blockSize, byteLimit,
+				status = get_firmware_copy_window(entry->size, byteLimit,
 					byteOffset, &windowOffset, &copiedBlockSize);
 				if (status != B_OK)
 					return status;
 
+				if (windowOffset > 0xffffffffU - copiedBlockOffset)
+					return B_BAD_VALUE;
 				copiedBlockOffset += windowOffset;
-				if (copiedBlockOffset < windowOffset)
-					return B_BAD_VALUE;
 
-				windowSourceOffset = payloadStart
-					+ static_cast<size_t>(windowOffset);
-				if (windowSourceOffset < payloadStart)
+				if (static_cast<size_t>(windowOffset)
+						> static_cast<size_t>(-1) - copiedSourceOffset) {
 					return B_BAD_VALUE;
+				}
+				copiedSourceOffset += static_cast<size_t>(windowOffset);
+			}
+
+			/*
+			    Linux mode must not classify or rewrite firmware payloads.
+			    The proven 2026-05-18 loader copied size / 4 words for every
+			    non-custom block. Later safe-image code added a whole-block
+			    zero scan here; KDL now confirms that scan faulted before
+			    reset or MMIO. Keep zero-fill experiments outside the Linux
+			    loader path.
+			*/
+			if (!linuxLoad && copiedBlockSize != 0) {
+				uint32 zeroFillWriteSize;
 
 				status = get_firmware_zero_fill_write_size(firmware,
-					firmwareSize, windowSourceOffset, blockType,
+					firmwareSize, copiedSourceOffset, entry->blockType,
 					copiedBlockOffset, copiedBlockSize, false,
 					selectedBlock != 0xffffffff && !safeImage, &zeroFill,
 					&zeroFillWriteSize);
 				if (status != B_OK)
 					return status;
-			} else if (!dryRun && linuxLoad) {
-				copiedBlockSize &= ~TERRA_SST_MMIO_WORD_MASK;
+				if (zeroFill)
+					copiedBlockSize = zeroFillWriteSize;
 			}
 
-			if (!dryRun) {
-				status = copy_firmware_block(firmware, firmwareSize,
-					payloadStart, blockType, blockRamOffset, blockSize,
-					copyFlags, byteLimit, byteOffset,
-					selectedBlock != 0xffffffff && !safeImage);
+			if (!linuxLoad && safeImage && copiedBlockSize != 0
+					&& entry->blockType == TERRA_SST_RAM_DDR) {
+				status = limit_known_safe_ddr_write_size(copiedBlockOffset,
+					copiedBlockSize, byteOffset, &copiedBlockSize);
 				if (status != B_OK)
 					return status;
 			}
 
+			status = copy_firmware_block(firmware, firmwareSize,
+				entry->sourceOffset, entry->blockType, entry->ramOffset,
+				entry->size, copyFlags, byteLimit, byteOffset,
+				selectedBlock != 0xffffffff && !safeImage);
+			if (status != B_OK)
+				return status;
+
 			if (zeroFill) {
-				sLastFirmwareCopyProgressTarget = zeroFillWriteSize;
-				sLastFirmwareCopyProgress = zeroFillWriteSize;
-				copiedBlockSize = zeroFillWriteSize;
+				sLastFirmwareCopyProgressTarget = copiedBlockSize;
+				sLastFirmwareCopyProgress = copiedBlockSize;
 			}
-
-			switch (blockType) {
-				case TERRA_SST_RAM_IRAM:
-					iramBytes += copiedBlockSize;
-					if (copiedBlockOffset + copiedBlockSize > iramEnd)
-						iramEnd = copiedBlockOffset + copiedBlockSize;
-					break;
-				case TERRA_SST_RAM_DRAM:
-					dramBytes += copiedBlockSize;
-					if (copiedBlockOffset + copiedBlockSize > dramEnd)
-						dramEnd = copiedBlockOffset + copiedBlockSize;
-					break;
-				case TERRA_SST_RAM_DDR:
-					ddrBytes += copiedBlockSize;
-					if (copiedBlockOffset + copiedBlockSize > ddrEnd)
-						ddrEnd = copiedBlockOffset + copiedBlockSize;
-					break;
-				default:
-					break;
-			}
-
-			blockCursor = payloadEnd;
 		}
 
-		if (blockCursor != moduleEnd)
+		if (copiedBlockOffset > 0xffffffffU - copiedBlockSize)
 			return B_BAD_VALUE;
+		copiedBlockEnd = copiedBlockOffset + copiedBlockSize;
 
-		cursor = moduleEnd;
+		switch (entry->blockType) {
+			case TERRA_SST_RAM_IRAM:
+				iramBytes += copiedBlockSize;
+				if (copiedBlockEnd > iramEnd)
+					iramEnd = copiedBlockEnd;
+				break;
+			case TERRA_SST_RAM_DRAM:
+				dramBytes += copiedBlockSize;
+				if (copiedBlockEnd > dramEnd)
+					dramEnd = copiedBlockEnd;
+				break;
+			case TERRA_SST_RAM_DDR:
+				ddrBytes += copiedBlockSize;
+				if (copiedBlockEnd > ddrEnd)
+					ddrEnd = copiedBlockEnd;
+				break;
+			default:
+				break;
+		}
 	}
 
-	if (cursor != firmwareSize)
-		return B_BAD_VALUE;
-
-	if ((copyFlags & TERRA_SST_COPY_FLAG_START_AFTER) != 0) {
+	if (!dryRun && (copyFlags & TERRA_SST_COPY_FLAG_START_AFTER) != 0) {
 		status = write_sst_dccm_config();
 		if (status != B_OK)
 			return status;
@@ -3646,7 +5816,7 @@ copy_sst_firmware_image(const uint8* firmware, size_t firmwareSize,
 			sSstRuntimeState = TERRA_SST_STATE_FIRMWARE_RUNNING;
 	}
 
-	if ((copyFlags & TERRA_SST_COPY_FLAG_IPC_VERSION) != 0)
+	if (!dryRun && (copyFlags & TERRA_SST_COPY_FLAG_IPC_VERSION) != 0)
 		(void)post_sst_get_fw_version_ipc();
 
 	/*
@@ -3666,23 +5836,79 @@ copy_sst_firmware_image(const uint8* firmware, size_t firmwareSize,
 		sSstRuntimeState = TERRA_SST_STATE_FIRMWARE_COPIED;
 	}
 
-	dprintf(DRIVER_NAME ": copied SST firmware blocks: iram=%" B_PRIu64
-		" dram=%" B_PRIu64 " ddr=%" B_PRIu64 "\n",
-		iramBytes, dramBytes, ddrBytes);
+	if (dryRun) {
+		dprintf(DRIVER_NAME ": validated SST firmware image: iram=%" B_PRIu64
+			" dram=%" B_PRIu64 " ddr=%" B_PRIu64 "\n",
+			iramBytes, dramBytes, ddrBytes);
+	} else {
+		dprintf(DRIVER_NAME ": copied SST firmware blocks: iram=%" B_PRIu64
+			" dram=%" B_PRIu64 " ddr=%" B_PRIu64 "\n",
+			iramBytes, dramBytes, ddrBytes);
+	}
 
 	return B_OK;
 }
 
 
+/*
+    Normal Media Kit startup reaches GET_BUFFERS before BUFFER_EXCHANGE.
+    Load the installed image there, while file I/O cannot delay the period
+    exchange loop. Diagnostic opens and reads never start or reset the DSP.
+
+    The operation semaphore covers the whole transaction. Latch a failed
+    attempt so repeated setup requests cannot hammer a stalled DSP. An
+    explicit safe-load after correcting the firmware remains the recovery
+    path: a running image always takes precedence over the failed latch.
+*/
+static status_t
+ensure_firmware_loaded_locked(void)
+{
+	if (sSstRuntimeState >= TERRA_SST_STATE_FIRMWARE_RUNNING)
+		return B_OK;
+	if (sStreamAllocated || sStreamRunning)
+		return B_BUSY;
+	if (sFirmwareAutoLoadAttempted)
+		return sFirmwareAutoLoadStatus == B_OK ? B_NO_INIT : sFirmwareAutoLoadStatus;
+
+	/* An unattached resource owner can become available on a later open. */
+	status_t status = validate_owned_lpe_resources(NULL);
+	if (status != B_OK)
+		return status;
+
+	sFirmwareAutoLoadAttempted = true;
+	sFirmwareAutoLoadStatus = B_BUSY;
+	uint8* firmware = NULL;
+	size_t size = 0;
+	status = terra_read_sst_firmware(&firmware, &size, sFirmwareAutoLoadPath,
+		sizeof(sFirmwareAutoLoadPath));
+	if (status == B_OK) {
+		status = copy_sst_firmware_image(firmware, size,
+			TERRA_SST_COPY_FLAG_SAFE_LOAD, 0xffffffffU, 0xffffffffU, 0);
+	}
+	free(firmware);
+	sFirmwareAutoLoadStatus = status;
+	dprintf(DRIVER_NAME ": firmware autoload: status=0x%08" B_PRIx32
+		" path=%s\n", status_to_report_word(status), sFirmwareAutoLoadPath);
+	return status;
+}
+
+
 static status_t TERRA_MAYBE_UNUSED
+// cppcheck-suppress unusedFunction
 append_lpe_mmio_snapshot(char* buffer, size_t bufferSize)
 {
+	terra_sst_lpe_resource_snapshot snapshot;
 	size_t offset;
 	int written;
 	status_t status;
 
 	if (buffer == NULL || bufferSize == 0)
 		return B_BAD_VALUE;
+	status = terra_sst_lpe_get_resource_snapshot(&snapshot);
+	if (status != B_OK)
+		return status;
+	if (!snapshot.attached || snapshot.resourceStatus != B_OK)
+		return B_NO_INIT;
 
 	offset = strlen(buffer);
 	if (offset >= bufferSize)
@@ -3690,14 +5916,16 @@ append_lpe_mmio_snapshot(char* buffer, size_t bufferSize)
 
 	written = snprintf(buffer + offset, bufferSize - offset,
 		"lpe_acpi_path: \\\\_SB.PCI0.LPEA\n"
-		"lpe_sta: 0x0000000f\n"
-		"lpe_base: base=0x%08x length=0x%08x\n"
-		"lpe_ddr_resource: base=0x%08x length=0x%08x\n"
-		"lpe_irqs: 24,25,26,27,28,29\n"
+		"lpe_base: base=0x%016" B_PRIxPHYSADDR
+		" length=0x%016" B_PRIxPHYSADDR
+		"\n"
+		"lpe_ddr_resource: base=0x%016" B_PRIxPHYSADDR
+		" length=0x%016" B_PRIxPHYSADDR "\n"
+		"lpe_irq_count: %" B_PRIu32 "\n"
 		"lpe_offsets: dma0=0x%05x dma1=0x%05x ssp2=0x%05x "
 		"iram=0x%05x dram=0x%05x shim=0x%05x mbox=0x%05x\n",
-		TERRASOUND_LPE_MMIO_BASE, TERRASOUND_LPE_MMIO_LENGTH,
-		TERRASOUND_LPE_SRAM_BASE, TERRASOUND_LPE_SRAM_LENGTH,
+		snapshot.lpeBase, snapshot.lpeSize,
+		snapshot.firmwareBase, snapshot.firmwareSize, snapshot.irqCount,
 		TERRASOUND_LPE_DMA0_OFFSET, TERRASOUND_LPE_DMA1_OFFSET,
 		TERRASOUND_LPE_SSP2_OFFSET, TERRASOUND_LPE_IRAM_OFFSET,
 		TERRASOUND_LPE_DRAM_OFFSET, TERRASOUND_LPE_SHIM_OFFSET,
@@ -3720,19 +5948,19 @@ append_lpe_mmio_snapshot(char* buffer, size_t bufferSize)
 	    boot log useful even when the driver is copied away from these notes.
 	*/
 	status = append_register_block(buffer, bufferSize, "lpe_shim_snapshot",
-		TERRASOUND_LPE_MMIO_BASE + TERRASOUND_LPE_SHIM_OFFSET,
+		snapshot.lpeBase + TERRASOUND_LPE_SHIM_OFFSET,
 		B_PAGE_SIZE);
 	if (status != B_OK)
 		return status;
 
 	status = append_register_block(buffer, bufferSize, "lpe_ssp2_snapshot",
-		TERRASOUND_LPE_MMIO_BASE + TERRASOUND_LPE_SSP2_OFFSET,
+		snapshot.lpeBase + TERRASOUND_LPE_SSP2_OFFSET,
 		B_PAGE_SIZE);
 	if (status != B_OK)
 		return status;
 
 	return append_register_block(buffer, bufferSize, "lpe_mbox_snapshot",
-		TERRASOUND_LPE_MMIO_BASE + TERRASOUND_LPE_MBOX_OFFSET,
+		snapshot.lpeBase + TERRASOUND_LPE_MBOX_OFFSET,
 		B_PAGE_SIZE);
 }
 
@@ -3741,9 +5969,36 @@ append_lpe_mmio_snapshot(char* buffer, size_t bufferSize)
 /* Device module                                                             */
 /* ------------------------------------------------------------------------- */
 
+static status_t legacy_write_locked(void* cookie, off_t position,
+	const void* buffer, size_t* _numBytes);
+
+
+static status_t
+initialize_sst_operation_lock(void)
+{
+	if (sSstOperationLockInitialized)
+		return B_OK;
+
+	sSstOperationSemaphore = create_sem(1, "terra SST operations");
+	if (sSstOperationSemaphore < B_OK)
+		return sSstOperationSemaphore;
+
+	sSstOperationLockInitialized = true;
+	/* A new attachment gets one automatic attempt; a close/open pair does not. */
+	sFirmwareAutoLoadAttempted = false;
+	sFirmwareAutoLoadStatus = B_NO_INIT;
+	sFirmwareAutoLoadPath[0] = '\0';
+	sPlaybackOwner = NULL;
+	return B_OK;
+}
+
+
 static status_t
 terra_sound_init_device(void* cookie, void** _device)
 {
+	if (cookie == NULL || _device == NULL)
+		return B_BAD_VALUE;
+
 	*_device = cookie;
 	return B_OK;
 }
@@ -3764,38 +6019,170 @@ terra_sound_open(void* cookie, const char* path, int flags, void** _cookie)
 	terra_sound_device* device = static_cast<terra_sound_device*>(cookie);
 	status_t status;
 
-	if (device == NULL)
+	if (device == NULL || _cookie == NULL)
 		return B_BAD_VALUE;
+	*_cookie = NULL;
+	if (!sSstOperationLockInitialized)
+		return B_NO_INIT;
 
-	status = rt5650_confirm(device);
+	status = acquire_sem(sSstOperationSemaphore);
+	if (status != B_OK)
+		return status;
+	status = confirm_codec_serialized(device);
 	if (status != B_OK) {
+		release_sem(sSstOperationSemaphore);
 		dprintf(DRIVER_NAME ": RT5650 confirmation failed: %" B_PRId32 "\n",
 			status);
 		return status;
 	}
 
+	if (device->openCount == 0xffffffffU) {
+		release_sem(sSstOperationSemaphore);
+		return B_BUSY;
+	}
+	terra_sound_cookie* opened = static_cast<terra_sound_cookie*>(
+		calloc(1, sizeof(terra_sound_cookie)));
+	if (opened == NULL) {
+		release_sem(sSstOperationSemaphore);
+		return B_NO_MEMORY;
+	}
+	opened->device = device;
 	device->openCount++;
-	*_cookie = device;
+	release_sem(sSstOperationSemaphore);
+	*_cookie = opened;
 	return B_OK;
+}
+
+
+/*
+    Final-close playback shutdown
+
+    This function is called with sSstOperationSemaphore held. The codec is
+    powered down first while its transport clocks remain available. DROP
+    then stops DMA, FREE transfers ownership of the ring back to the host,
+    and DAPM-equivalent commands remove the route and SSP.
+
+    The interrupt handler is removed before DROP. This gives the polling
+    cleanup path sole ownership of IPCD while it drains the last period
+    notification and waits for command responses.
+
+    DMA pages are released only after FREE succeeds. If DROP or FREE fails,
+    the pages remain allocated because firmware may still own their physical
+    addresses.
+*/
+static status_t
+shutdown_playback_locked(terra_sound_device* device)
+{
+	status_t firstError = B_OK;
+	status_t codecStatus;
+	status_t status;
+
+	if (device == NULL)
+		return B_BAD_VALUE;
+
+	/*
+	    Codec mute, depop, and amplifier shutdown require the existing clock
+	    and signal path. Finish them before DROP/FREE and route/SSP teardown.
+	    The operation lock precedes the codec lock, as it does at startup.
+	    Even if I2C fails, stop DMA, but retain the route and clocks until a
+	    later explicit shutdown can finish the analog sequence.
+	*/
+	codecStatus = stop_codec_playback_serialized(device);
+	if (codecStatus != B_OK)
+		firstError = codecStatus;
+	teardown_sst_interrupt();
+
+	status = post_sst_drop_stream_ipc();
+	if (status != B_OK) {
+		if (firstError == B_OK)
+			firstError = status;
+	} else {
+		status = post_sst_free_stream_ipc();
+		if (status != B_OK) {
+			if (firstError == B_OK)
+				firstError = status;
+		} else if (firstError == B_OK && sSstPlaybackRouted) {
+			status = post_sst_playback_unroute_ipcs();
+			if (status == B_OK)
+				sSstPlaybackRouted = false;
+			else
+				firstError = status;
+		}
+
+		if (firstError == B_OK && sSstSspConfigured) {
+			status = post_sst_hw_set_ssp_ipc(false);
+			if (status == B_OK)
+				status = post_sst_vb_idle_ipc();
+			if (status == B_OK)
+				sSstSspConfigured = false;
+			else
+				firstError = status;
+		}
+	}
+
+	if (!sStreamAllocated && !sStreamRunning)
+		release_stream_buffer();
+
+	if (firstError == B_OK) {
+		sSstPipelineAttempted = false;
+		sSstPipelineStatus = B_NO_INIT;
+		sSstPipelineFailureStage = TERRA_SST_PIPELINE_STAGE_NONE;
+		if (sSstRuntimeState >= TERRA_SST_STATE_FIRMWARE_RUNNING)
+			sSstRuntimeState = TERRA_SST_STATE_FIRMWARE_RUNNING;
+	} else {
+		sSstPipelineAttempted = true;
+		sSstPipelineStatus = firstError;
+	}
+
+	return firstError;
 }
 
 
 static status_t
 terra_sound_close(void* cookie)
 {
-	terra_sound_device* device = static_cast<terra_sound_device*>(cookie);
+	terra_sound_cookie* opened = static_cast<terra_sound_cookie*>(cookie);
+	status_t status;
 
-	if (device != NULL && device->openCount > 0)
-		device->openCount--;
+	if (opened == NULL || opened->device == NULL)
+		return B_BAD_VALUE;
+	terra_sound_device* device = opened->device;
+	if (!sSstOperationLockInitialized)
+		return B_NO_INIT;
 
-	return B_OK;
+	status = acquire_sem(sSstOperationSemaphore);
+	if (status != B_OK)
+		return status;
+
+	if (opened->closed || device->openCount == 0) {
+		release_sem(sSstOperationSemaphore);
+		return B_BAD_VALUE;
+	}
+
+	opened->closed = true;
+	device->openCount--;
+	if (sPlaybackOwner == opened || device->openCount == 0)
+		status = shutdown_playback_locked(device);
+	else
+		status = B_OK;
+	/*
+	    A diagnostic reader must not prolong the PCM owner's DMA lifetime.
+	    Failed shutdown retains the pages and stream flags, but never a
+	    pointer to a cookie that devfs is about to free. GET_BUFFERS rejects
+	    an orphaned live stream until shutdown or explicit recovery succeeds.
+	*/
+	if (sPlaybackOwner == opened)
+		sPlaybackOwner = NULL;
+
+	release_sem(sSstOperationSemaphore);
+	return status;
 }
 
 
 static status_t
 terra_sound_free(void* cookie)
 {
-	(void)cookie;
+	free(cookie);
 	return B_OK;
 }
 
@@ -3803,26 +6190,48 @@ terra_sound_free(void* cookie)
 static status_t
 terra_sound_read(void* cookie, off_t position, void* buffer, size_t* _numBytes)
 {
-	terra_sound_device* device = static_cast<terra_sound_device*>(cookie);
-	char report[768];
+	terra_sound_cookie* opened = static_cast<terra_sound_cookie*>(cookie);
+	if (opened == NULL || opened->device == NULL)
+		return B_BAD_VALUE;
+	terra_sound_device* device = opened->device;
+	char* report = sDeviceReport;
 	size_t reportLength;
 	size_t available;
 	status_t status;
 
 	if (_numBytes == NULL)
 		return B_BAD_VALUE;
+	if (*_numBytes == 0)
+		return B_OK;
+	if (buffer == NULL) {
+		*_numBytes = 0;
+		return B_BAD_VALUE;
+	}
+	if (!sSstOperationLockInitialized) {
+		*_numBytes = 0;
+		return B_NO_INIT;
+	}
+	if (position < 0) {
+		*_numBytes = 0;
+		return B_BAD_VALUE;
+	}
 
-	memset(report, 0, sizeof(report));
-	status = build_report(device, report, sizeof(report));
-	if (status != B_OK)
+	status = acquire_sem(sSstOperationSemaphore);
+	if (status != B_OK) {
+		*_numBytes = 0;
 		return status;
+	}
+	memset(report, 0, TERRA_SOUND_DEVICE_REPORT_SIZE);
+	status = build_report(device, report, TERRA_SOUND_DEVICE_REPORT_SIZE);
+	if (status != B_OK) {
+		release_sem(sSstOperationSemaphore);
+		return status;
+	}
 
 	reportLength = strlen(report);
-	if (position < 0)
-		return B_BAD_VALUE;
-
 	if (static_cast<uint64>(position) >= reportLength) {
 		*_numBytes = 0;
+		release_sem(sSstOperationSemaphore);
 		return B_OK;
 	}
 
@@ -3830,9 +6239,74 @@ terra_sound_read(void* cookie, off_t position, void* buffer, size_t* _numBytes)
 	if (*_numBytes > available)
 		*_numBytes = available;
 
-	status = user_memcpy(buffer, report + position, *_numBytes);
+	status = terra_copy_to_user(buffer, report + position, *_numBytes);
 	if (status != B_OK) {
 		*_numBytes = 0;
+		release_sem(sSstOperationSemaphore);
+		return B_BAD_ADDRESS;
+	}
+
+	release_sem(sSstOperationSemaphore);
+	return B_OK;
+}
+
+
+static status_t
+terra_multi_get_description(void* arg)
+{
+	multi_description description;
+	multi_channel_info channels[2];
+	multi_channel_info* userChannels;
+	int32 requestedChannels;
+	int32 returnedChannels;
+
+	if (arg == NULL
+			|| terra_copy_from_user(&description, arg, sizeof(description)) != B_OK) {
+		return B_BAD_ADDRESS;
+	}
+
+	userChannels = description.channels;
+	requestedChannels = description.request_channel_count;
+	if (requestedChannels < 0)
+		return B_BAD_VALUE;
+
+	description = multi_description();
+	description.info_size = sizeof(description);
+	description.interface_version = B_CURRENT_INTERFACE_VERSION;
+	description.interface_minimum = B_MINIMUM_INTERFACE_VERSION;
+	strlcpy(description.friendly_name, "Terra internal audio",
+		sizeof(description.friendly_name));
+	strlcpy(description.vendor_info, "Intel SST / Realtek RT5650",
+		sizeof(description.vendor_info));
+	description.output_channel_count = 2;
+	description.output_rates = B_SR_48000;
+	description.output_formats = B_FMT_16BIT;
+	description.lock_sources = B_MULTI_LOCK_INTERNAL;
+	description.interface_flags = B_MULTI_INTERFACE_PLAYBACK;
+	description.start_latency = TERRA_SST_TEST_PCM_PERIOD_FRAMES * 1000000LL
+		/ TERRA_SST_TEST_SAMPLE_RATE;
+	description.channels = userChannels;
+
+	returnedChannels = requestedChannels < 2 ? requestedChannels : 2;
+	description.request_channel_count = returnedChannels;
+
+	memset(channels, 0, sizeof(channels));
+	channels[0].channel_id = 0;
+	channels[0].kind = B_MULTI_OUTPUT_CHANNEL;
+	channels[0].designations = B_CHANNEL_LEFT | B_CHANNEL_STEREO_BUS;
+	channels[0].connectors = B_CHANNEL_ANALOG_HEADER;
+	channels[1].channel_id = 1;
+	channels[1].kind = B_MULTI_OUTPUT_CHANNEL;
+	channels[1].designations = B_CHANNEL_RIGHT | B_CHANNEL_STEREO_BUS;
+	channels[1].connectors = B_CHANNEL_ANALOG_HEADER;
+
+	if (terra_copy_to_user(arg, &description, sizeof(description)) != B_OK)
+		return B_BAD_ADDRESS;
+	if (returnedChannels > 0
+			&& (userChannels == NULL
+				|| terra_copy_to_user(userChannels, channels,
+					static_cast<size_t>(returnedChannels)
+						* sizeof(channels[0])) != B_OK)) {
 		return B_BAD_ADDRESS;
 	}
 
@@ -3841,31 +6315,770 @@ terra_sound_read(void* cookie, off_t position, void* buffer, size_t* _numBytes)
 
 
 static status_t
+terra_multi_get_enabled_channels(void* arg)
+{
+	multi_channel_enable enable;
+	uchar* userBits;
+	uchar bits = 0x03;
+
+	if (arg == NULL || terra_copy_from_user(&enable, arg, sizeof(enable)) != B_OK)
+		return B_BAD_ADDRESS;
+
+	userBits = enable.enable_bits;
+	if (userBits == NULL || terra_copy_to_user(userBits, &bits, sizeof(bits)) != B_OK)
+		return B_BAD_ADDRESS;
+
+	enable.info_size = sizeof(enable);
+	enable.lock_source = B_MULTI_LOCK_INTERNAL;
+	enable.lock_data = 0;
+	enable.timecode_source = 0;
+	if (terra_copy_to_user(arg, &enable, sizeof(enable)) != B_OK)
+		return B_BAD_ADDRESS;
+
+	return B_OK;
+}
+
+
+static status_t
+terra_multi_set_enabled_channels(const void* arg)
+{
+	multi_channel_enable enable;
+	uchar bits;
+
+	if (arg == NULL || terra_copy_from_user(&enable, arg, sizeof(enable)) != B_OK)
+		return B_BAD_ADDRESS;
+	if (enable.enable_bits == NULL
+			|| terra_copy_from_user(&bits, enable.enable_bits, sizeof(bits)) != B_OK) {
+		return B_BAD_ADDRESS;
+	}
+
+	/*
+	    Terra's internal speaker path is a fixed stereo SSP link. The DSP
+	    route cannot independently disable one side without rebuilding the
+	    firmware graph, so both channels must remain enabled.
+	*/
+	if ((bits & 0x03) != 0x03)
+		return B_NOT_SUPPORTED;
+
+	return B_OK;
+}
+
+
+static status_t
+terra_multi_get_global_format(void* arg)
+{
+	multi_format_info format;
+
+	if (arg == NULL || terra_copy_from_user(&format, arg, sizeof(format)) != B_OK)
+		return B_BAD_ADDRESS;
+
+	format = multi_format_info();
+	format.info_size = sizeof(format);
+	format.output_latency = TERRA_SST_TEST_PCM_PERIOD_FRAMES * 1000000LL
+		/ TERRA_SST_TEST_SAMPLE_RATE;
+	format.output.rate = B_SR_48000;
+	format.output.cvsr = TERRA_SST_TEST_SAMPLE_RATE;
+	format.output.format = B_FMT_16BIT;
+
+	if (terra_copy_to_user(arg, &format, sizeof(format)) != B_OK)
+		return B_BAD_ADDRESS;
+	return B_OK;
+}
+
+
+static status_t
+terra_multi_set_global_format(void* arg)
+{
+	multi_format_info format;
+
+	if (arg == NULL || terra_copy_from_user(&format, arg, sizeof(format)) != B_OK)
+		return B_BAD_ADDRESS;
+	if (format.output.rate != B_SR_48000
+			|| format.output.format != B_FMT_16BIT) {
+		return B_NOT_SUPPORTED;
+	}
+
+	format.output_latency = TERRA_SST_TEST_PCM_PERIOD_FRAMES * 1000000LL
+		/ TERRA_SST_TEST_SAMPLE_RATE;
+	format.output.cvsr = TERRA_SST_TEST_SAMPLE_RATE;
+	if (terra_copy_to_user(arg, &format, sizeof(format)) != B_OK)
+		return B_BAD_ADDRESS;
+	return B_OK;
+}
+
+
+static status_t
+terra_multi_list_mix_controls(void* arg)
+{
+	multi_mix_control_info controls;
+
+	if (arg == NULL || terra_copy_from_user(&controls, arg, sizeof(controls)) != B_OK)
+		return B_BAD_ADDRESS;
+
+	/*
+	    Route setup uses unity SST/DAC gain and independent board-limited
+	    output gains: -6 dB for speakers, -13.5 dB for headphones. These are
+	    programmed directly; there is no separate Media Kit hardware-mixer
+	    state that can leave the speaker control muted. Mutable controls need
+	    serialized codec setters and the speaker-volume RC-clock sequence
+	    before they can be advertised here.
+	*/
+	controls.control_count = 0;
+	if (terra_copy_to_user(arg, &controls, sizeof(controls)) != B_OK)
+		return B_BAD_ADDRESS;
+	return B_OK;
+}
+
+
+static status_t
+terra_multi_get_buffers(terra_sound_cookie* opened, void* arg)
+{
+	multi_buffer_list list;
+	buffer_desc* userRows[TERRA_SST_TEST_PCM_PERIOD_COUNT];
+	buffer_desc descriptors[2];
+	if (!sSstOperationLockInitialized)
+		return B_NO_INIT;
+	status_t status = acquire_sem(sSstOperationSemaphore);
+	if (status != B_OK)
+		return status;
+
+	sLastMultiBufferSetupStage = TERRA_MULTI_BUFFER_STAGE_COPY_REQUEST;
+	sLastMultiBufferSetupStatus = B_BUSY;
+	if (opened == NULL || opened->closed) {
+		status = B_BAD_VALUE;
+		goto out;
+	}
+	if ((sPlaybackOwner != NULL && sPlaybackOwner != opened)
+			|| sStreamRunning || (sPlaybackOwner == NULL && sStreamAllocated)) {
+		status = B_BUSY;
+		goto out;
+	}
+	if (arg == NULL || terra_copy_from_user(&list, arg, sizeof(list)) != B_OK) {
+		status = B_BAD_ADDRESS;
+		goto out;
+	}
+	if (list.request_playback_buffers
+			< static_cast<int32>(TERRA_SST_TEST_PCM_PERIOD_COUNT)
+			|| list.request_playback_channels < 2
+			|| list.playback_buffers == NULL) {
+		status = B_BAD_VALUE;
+		goto out;
+	}
+
+	sLastMultiBufferSetupStage = TERRA_MULTI_BUFFER_STAGE_COPY_ROWS;
+	if (terra_copy_from_user(static_cast<void*>(userRows),
+			static_cast<const void*>(list.playback_buffers),
+			sizeof(userRows)) != B_OK) {
+		status = B_BAD_ADDRESS;
+		goto out;
+	}
+
+	sLastMultiBufferSetupStage = TERRA_MULTI_BUFFER_STAGE_VALIDATE_ROW;
+	for (uint32 index = 0; index < TERRA_SST_TEST_PCM_PERIOD_COUNT; index++) {
+		if (userRows[index] == NULL) {
+			status = B_BAD_ADDRESS;
+			goto out;
+		}
+	}
+
+	sLastMultiBufferSetupStage = TERRA_MULTI_BUFFER_STAGE_FIRMWARE;
+	status = ensure_firmware_loaded_locked();
+	if (status != B_OK)
+		goto out;
+
+	sLastMultiBufferSetupStage = TERRA_MULTI_BUFFER_STAGE_PREPARE_AREA;
+	status = prepare_stream_test_buffer(false);
+	if (status != B_OK) {
+		sLastMultiBufferSetupStatus = status;
+		goto out;
+	}
+	/* Even a later user-copy failure must leave the area owned until close. */
+	sPlaybackOwner = opened;
+
+	for (uint32 bufferIndex = 0;
+			bufferIndex < TERRA_SST_TEST_PCM_PERIOD_COUNT; bufferIndex++) {
+		memset(descriptors, 0, sizeof(descriptors));
+		descriptors[0].base = static_cast<char*>(sStreamUserBuffer)
+			+ static_cast<size_t>(bufferIndex) * TERRA_SST_TEST_PCM_PERIOD_SIZE;
+		descriptors[0].stride = TERRA_SST_TEST_PCM_FRAME_BYTES;
+		descriptors[1].base = descriptors[0].base
+			+ TERRA_SST_TEST_PCM_SAMPLE_BYTES;
+		descriptors[1].stride = TERRA_SST_TEST_PCM_FRAME_BYTES;
+		sLastMultiBufferSetupStage
+			= TERRA_MULTI_BUFFER_STAGE_COPY_DESCRIPTORS;
+		if (terra_copy_to_user(userRows[bufferIndex], descriptors,
+				sizeof(descriptors)) != B_OK) {
+			status = B_BAD_ADDRESS;
+			sLastMultiBufferSetupStatus = status;
+			goto out;
+		}
+	}
+
+	list.flags = B_MULTI_BUFFER_PLAYBACK;
+	list.return_playback_buffers = TERRA_SST_TEST_PCM_PERIOD_COUNT;
+	list.return_playback_channels = 2;
+	list.return_playback_buffer_size = TERRA_SST_TEST_PCM_PERIOD_FRAMES;
+	list.return_record_buffers = 0;
+	list.return_record_channels = 0;
+	list.return_record_buffer_size = 0;
+
+	sLastMultiBufferSetupStage = TERRA_MULTI_BUFFER_STAGE_COPY_RESPONSE;
+	if (terra_copy_to_user(arg, &list, sizeof(list)) != B_OK) {
+		status = B_BAD_ADDRESS;
+		sLastMultiBufferSetupStatus = status;
+		goto out;
+	}
+
+	/*
+	    Publish the configuration only after Media Server has received every
+	    descriptor and the completed list. A short or invalid user mapping
+	    must not make BUFFER_EXCHANGE believe that setup succeeded.
+	*/
+	sMultiAudioBuffersConfigured = true;
+	sPlaybackExchangePrimed = false;
+	sLastMultiBufferSetupStage = TERRA_MULTI_BUFFER_STAGE_COMPLETE;
+	sLastMultiBufferSetupStatus = B_OK;
+
+out:
+	sLastMultiBufferSetupStatus = status;
+	/*
+	    Keep the operation semaphore until every exported address has been
+	    copied. Final close uses the same semaphore before releasing the
+	    cloned stream area, so it cannot invalidate these descriptors midway
+	    through GET_BUFFERS.
+	*/
+	release_sem(sSstOperationSemaphore);
+	return status;
+}
+
+
+/*
+    Initial playback owns the SST operation lock, then the codec lock. These
+    callbacks run synchronously at the codec's power boundaries; neither takes
+    either lock again. The jack worker never uses them: codec-reset recovery
+    retains the already-running transport and must not issue another VB_START.
+*/
+static status_t
+enable_playback_transport_clocks(void* cookie)
+{
+	if (cookie == NULL)
+		return B_BAD_VALUE;
+	if (!sSstSspConfigured) {
+		sSstPipelineFailureStage = TERRA_SST_PIPELINE_STAGE_SSP;
+		status_t status = post_sst_configure_ssp_ipc();
+		if (status != B_OK)
+			return status;
+		sSstSspConfigured = true;
+		sSstRuntimeState = TERRA_SST_STATE_SSP_CONFIGURED;
+	}
+	sSstPipelineFailureStage = TERRA_SST_PIPELINE_STAGE_CODEC;
+	return B_OK;
+}
+
+
+static status_t
+configure_playback_transport_route(void* cookie)
+{
+	if (cookie == NULL || !sSstSspConfigured)
+		return B_NO_INIT;
+	if (!sSstPlaybackRouted) {
+		sSstPipelineFailureStage = TERRA_SST_PIPELINE_STAGE_ROUTE;
+		status_t status = post_sst_playback_route_ipcs();
+		if (status != B_OK)
+			return status;
+		sSstPlaybackRouted = true;
+	}
+	sSstPipelineFailureStage = TERRA_SST_PIPELINE_STAGE_CODEC;
+	return B_OK;
+}
+
+
+/*
+    This function is called with sSstOperationSemaphore held. It deliberately
+    performs no firmware file I/O. Firmware must already have been loaded into
+    the device instance, after which the normal Media Server exchange path can
+    finish configuration and start playback exactly once.
+*/
+static status_t
+terra_multi_ensure_pipeline(terra_sound_device* device)
+{
+	bigtime_t setupStarted;
+	status_t status;
+
+	if (device == NULL)
+		return B_BAD_VALUE;
+	if (!sMultiAudioBuffersConfigured || sStreamTestBuffer == NULL)
+		return B_NO_INIT;
+	if (sSstRuntimeState < TERRA_SST_STATE_FIRMWARE_RUNNING)
+		return B_NO_INIT;
+	if (sSstPipelineAttempted)
+		return sSstPipelineStatus;
+
+	/*
+	    Media Server can immediately request another exchange after an error.
+	    A failed SST setup command must not therefore restart the entire
+	    hardware sequence for every 5 ms period. Apart from violating Linux's
+	    one-shot VB_START rule, that retry loop can flood a wedged DSP until
+	    the machine becomes unresponsive. A firmware reload or a clean force
+	    stop resets this latch.
+	*/
+	sSstPipelineAttempted = true;
+	sSstPipelineStatus = B_BUSY;
+	sSstPipelineFailureStage = TERRA_SST_PIPELINE_STAGE_CODEC;
+	setupStarted = system_time();
+
+	/*
+	    R52 enables SSP during backend hw_params, before codec DAPM power-up.
+	    The codec's synchronous hooks establish those clocks while the output
+	    is still muted, then configure the digital route after codec supplies
+	    are ready. DAC and amplifier power follow. No stream is allocated or
+	    started until this complete transaction succeeds.
+	*/
+	status = prepare_codec_playback_serialized(device);
+	if (status != B_OK)
+		goto failed;
+
+	if (!sStreamAllocated) {
+		sSstPipelineFailureStage = TERRA_SST_PIPELINE_STAGE_ALLOCATE;
+		status = post_sst_alloc_stream_ipc();
+		if (status != B_OK)
+			goto failed;
+	}
+
+	/*
+	    R52 creates media1_in with ALLOC_STREAM. Its ASoC core then invokes
+	    sst_media_digital_mute() after prepare, which sends the front-end gain
+	    only after that dynamic pipe exists and before the START trigger.
+	    Sending this valid destination during route setup can address a
+	    not-yet-created firmware module.
+	*/
+	sSstPipelineFailureStage = TERRA_SST_PIPELINE_STAGE_GAIN;
+	status = post_sst_gain_ipc(TERRA_SST_TASK_ID_MMX,
+		TERRA_SST_PATH_INDEX_MEDIA1_IN);
+	if (status != B_OK)
+		goto failed;
+
+	if (!sStreamRunning) {
+		sSstPipelineFailureStage = TERRA_SST_PIPELINE_STAGE_START;
+		status = post_sst_start_stream_ipc();
+		if (status != B_OK)
+			goto failed;
+	}
+
+	sSstPipelineFailureStage = TERRA_SST_PIPELINE_STAGE_INTERRUPT;
+	status = ensure_sst_interrupt_ready();
+	if (status != B_OK)
+		goto failed;
+
+	sSstPipelineStatus = B_OK;
+	sSstPipelineFailureStage = TERRA_SST_PIPELINE_STAGE_NONE;
+	sSstPipelineSetupDuration = system_time() - setupStarted;
+	return B_OK;
+
+failed:
+	stop_codec_playback_serialized(device);
+	sSstPipelineStatus = status;
+	sSstPipelineSetupDuration = system_time() - setupStarted;
+	dprintf(DRIVER_NAME ": SST playback pipeline stopped after stage %"
+		B_PRIu32 ", status 0x%08" B_PRIx32 ", command 0x%02" B_PRIx32
+		", codec stage %" B_PRIu8 ", codec register 0x%02" B_PRIx8
+		", codec status 0x%08" B_PRIx32 "\n",
+		static_cast<uint32>(sSstPipelineFailureStage),
+		static_cast<uint32>(status), sLastHostIpcCommand,
+		device->codec.lastPlaybackFailureStage,
+		device->codec.lastPlaybackFailureRegister,
+		static_cast<uint32>(device->codec.lastPlaybackFailureStatus));
+	return status;
+}
+
+
+/*
+    multi_audio exchange clock
+
+    Haiku's MultiAudioNode currently ignores the return value from
+    B_MULTI_BUFFER_EXCHANGE and continues using the structure passed to the
+    driver. Returning B_NO_INIT before firmware is loaded therefore exposes
+    uninitialized timestamps to TimeComputer and also creates a tight
+    real-time-priority retry loop.
+
+    A hardware-less exchange supplies a complete, 5 ms paced clock record
+    while leaving SST, the codec, and the DMA engine untouched. The same
+    fallback keeps Media Server's time source valid after a bounded hardware
+    timeout. The report retains the underlying failure status.
+*/
+static void
+fill_playback_buffer_info_locked(multi_buffer_info* info)
+{
+	if (info == NULL)
+		return;
+
+	info->flags = B_MULTI_BUFFER_PLAYBACK;
+	info->playback_buffer_cycle = sPlaybackBufferCycle;
+	info->played_real_time = sPlaybackRealTime;
+	info->played_frames_count = sPlaybackFramesCount;
+	info->record_buffer_cycle = -1;
+	info->recorded_real_time = 0;
+	info->recorded_frames_count = 0;
+}
+
+
+static void
+advance_software_playback_clock_locked(bigtime_t now)
+{
+	uint64 periods = 1;
+
+	if (sPlaybackRealTime > 0 && now > sPlaybackRealTime) {
+		uint64 elapsed = static_cast<uint64>(now - sPlaybackRealTime);
+
+		periods = (elapsed + TERRA_SST_PLAYBACK_PERIOD_US / 2)
+			/ TERRA_SST_PLAYBACK_PERIOD_US;
+		if (periods == 0)
+			periods = 1;
+		if (periods > 0xffffffffULL)
+			periods = 0xffffffffULL;
+	}
+
+	if (sPlaybackBufferCycle < 0) {
+		sPlaybackBufferCycle = 0;
+	} else {
+		sPlaybackBufferCycle = static_cast<int32>(
+			(static_cast<uint64>(sPlaybackBufferCycle)
+				+ periods % TERRA_SST_TEST_PCM_PERIOD_COUNT)
+			% TERRA_SST_TEST_PCM_PERIOD_COUNT);
+	}
+
+	if (periods > static_cast<uint64>(0x7fffffffffffffffLL
+			- sPlaybackFramesCount)
+			/ TERRA_SST_TEST_PCM_PERIOD_FRAMES) {
+		sPlaybackFramesCount = 0x7fffffffffffffffLL;
+	} else {
+		sPlaybackFramesCount += static_cast<bigtime_t>(
+			periods * TERRA_SST_TEST_PCM_PERIOD_FRAMES);
+	}
+	sPlaybackRealTime = now;
+}
+
+
+static status_t
+terra_multi_software_exchange(multi_buffer_info* info, void* arg,
+	status_t reason)
+{
+	cpu_status interruptState;
+	status_t status;
+
+	if (info == NULL || arg == NULL)
+		return B_BAD_VALUE;
+
+	status = snooze(TERRA_SST_PLAYBACK_PERIOD_US);
+	if (status != B_OK && status != B_INTERRUPTED)
+		return status;
+
+	interruptState = disable_interrupts();
+	acquire_spinlock(&sPlaybackLock);
+	advance_software_playback_clock_locked(system_time());
+	sPlaybackSoftwareExchanges++;
+	if (reason != B_OK && reason != B_NO_INIT)
+		sPlaybackFallbackExchanges++;
+	sLastPlaybackExchangeStatus = reason;
+	fill_playback_buffer_info_locked(info);
+	release_spinlock(&sPlaybackLock);
+	restore_interrupts(interruptState);
+
+	if (terra_copy_to_user(arg, info, sizeof(*info)) != B_OK)
+		return B_BAD_ADDRESS;
+	return B_OK;
+}
+
+
+static void
+inspect_filled_playback_buffer(int32 filledCycle)
+{
+	const uint8* bytes;
+	cpu_status interruptState;
+	terra_pcm_levels levels;
+	uint32 checksum = 0;
+	uint32 nonzeroBytes = 0;
+
+	if (sStreamTestBuffer == NULL || filledCycle < 0
+			|| filledCycle
+				>= static_cast<int32>(TERRA_SST_TEST_PCM_PERIOD_COUNT)) {
+		return;
+	}
+
+	/*
+	    MultiAudioNode fills cycle (reportedCycle - 1) after an exchange
+	    returns. Sampling that exact cycle on the following exchange proves
+	    what userland supplied without mistaking the next empty cycle for the
+	    completed one. It is also safely behind the DSP's current position.
+	*/
+	bytes = static_cast<const uint8*>(sStreamTestBuffer)
+		+ static_cast<size_t>(filledCycle)
+			* TERRA_SST_TEST_PCM_PERIOD_SIZE;
+
+	for (uint32 index = 0; index < TERRA_SST_TEST_PCM_PERIOD_SIZE; index++) {
+		uint8 value = bytes[index];
+
+		if (value != 0)
+			nonzeroBytes++;
+		checksum = checksum * 16777619U ^ value;
+	}
+	/* A nonzero byte alone cannot distinguish useful PCM from DC or -90 dBFS. */
+	terra_measure_stereo_s16le(bytes, TERRA_SST_TEST_PCM_PERIOD_FRAMES, &levels);
+
+	interruptState = disable_interrupts();
+	acquire_spinlock(&sPlaybackLock);
+	sLastPlaybackInspectedCycle = filledCycle;
+	sLastPlaybackNonzeroBytes = nonzeroBytes;
+	sLastPlaybackChecksum = checksum;
+	sLastPlaybackLevels = levels;
+	if (nonzeroBytes > 0)
+		sPlaybackNonzeroPeriods++;
+	release_spinlock(&sPlaybackLock);
+	restore_interrupts(interruptState);
+}
+
+
+/* Check both the open handle and the team into which the PCM ring was cloned. */
+static status_t
+validate_playback_owner_locked(const terra_sound_cookie* opened)
+{
+	if (opened == NULL || opened->closed || sPlaybackOwner != opened)
+		return B_NOT_ALLOWED;
+	thread_info info;
+	status_t status = get_thread_info(find_thread(NULL), &info);
+	if (status != B_OK)
+		return status;
+	return info.team == sStreamUserTeam ? B_OK : B_NOT_ALLOWED;
+}
+
+
+static status_t
+terra_multi_buffer_exchange(const terra_sound_cookie* opened, void* arg)
+{
+	multi_buffer_info info;
+	cpu_status interruptState;
+	int32 previousReportedCycle;
+	status_t faultStatus;
+	status_t status;
+
+	if (arg == NULL || terra_copy_from_user(&info, arg, sizeof(info)) != B_OK)
+		return B_BAD_ADDRESS;
+	if (!sSstOperationLockInitialized)
+		return B_NO_INIT;
+
+	status = acquire_sem(sSstOperationSemaphore);
+	if (status != B_OK)
+		return status;
+	status = validate_playback_owner_locked(opened);
+	if (status != B_OK) {
+		release_sem(sSstOperationSemaphore);
+		return status;
+	}
+	if (!sPlaybackExchangePrimed) {
+		/*
+		    Return one complete clock record before terra_multi_ensure_pipeline()
+		    can spend time in codec settling and SST IPC. Keep the operation
+		    semaphore held across this single 5 ms exchange so a concurrent
+		    firmware or close request cannot invalidate the new buffer setup.
+		*/
+		status = terra_multi_software_exchange(&info, arg, B_OK);
+		if (status == B_OK)
+			sPlaybackExchangePrimed = true;
+		release_sem(sSstOperationSemaphore);
+		return status;
+	}
+	status = terra_multi_ensure_pipeline(opened->device);
+	if (status != B_OK) {
+		release_sem(sSstOperationSemaphore);
+		return terra_multi_software_exchange(&info, arg, status);
+	}
+	if (sPlaybackReadySemaphore < B_OK) {
+		release_sem(sSstOperationSemaphore);
+		return terra_multi_software_exchange(&info, arg, B_NO_INIT);
+	}
+
+	/*
+	    Final close removes the interrupt handler, deletes the period
+	    semaphore, and releases the DMA area while holding the operation
+	    semaphore. Retain it across this bounded wait and the subsequent
+	    buffer inspection so none of those objects can disappear under an
+	    active exchange.
+	*/
+	status = acquire_sem_etc(sPlaybackReadySemaphore, 1,
+		B_CAN_INTERRUPT | B_RELATIVE_TIMEOUT, TERRA_SST_PLAYBACK_WAIT_US);
+	if (status != B_OK) {
+		release_sem(sSstOperationSemaphore);
+		return terra_multi_software_exchange(&info, arg, status);
+	}
+
+	interruptState = disable_interrupts();
+	acquire_spinlock(&sPlaybackLock);
+	faultStatus = sPlaybackFaultStatus;
+	sPlaybackFaultStatus = B_OK;
+	sLastPlaybackExchangeStatus = faultStatus;
+	fill_playback_buffer_info_locked(&info);
+	previousReportedCycle = sLastPlaybackReportedCycle;
+	sLastPlaybackReportedCycle = info.playback_buffer_cycle;
+	sPlaybackHardwareExchanges++;
+	release_spinlock(&sPlaybackLock);
+	restore_interrupts(interruptState);
+
+	if (info.playback_buffer_cycle < 0
+			|| info.playback_buffer_cycle
+				>= static_cast<int32>(TERRA_SST_TEST_PCM_PERIOD_COUNT)) {
+		release_sem(sSstOperationSemaphore);
+		return terra_multi_software_exchange(&info, arg, B_BAD_DATA);
+	}
+
+	if (previousReportedCycle >= 0) {
+		int32 filledCycle = (previousReportedCycle - 1
+				+ static_cast<int32>(TERRA_SST_TEST_PCM_PERIOD_COUNT))
+			% static_cast<int32>(TERRA_SST_TEST_PCM_PERIOD_COUNT);
+		inspect_filled_playback_buffer(filledCycle);
+	}
+
+	status = terra_copy_to_user(arg, &info, sizeof(info)) == B_OK
+		? B_OK : B_BAD_ADDRESS;
+	release_sem(sSstOperationSemaphore);
+	if (status != B_OK)
+		return status;
+	/*
+	    MultiAudioNode does not consume a buffer-exchange error status. Keep
+	    its clock input valid and expose an underrun through the diagnostic
+	    counters and last_status field instead.
+	*/
+	(void)faultStatus;
+	return B_OK;
+}
+
+
+static status_t
+terra_multi_force_stop(const terra_sound_cookie* opened)
+{
+	bool cleanRestart;
+	status_t codecStatus;
+	status_t status;
+
+	if (opened == NULL || opened->device == NULL)
+		return B_BAD_VALUE;
+	terra_sound_device* device = opened->device;
+	if (!sSstOperationLockInitialized)
+		return B_NO_INIT;
+
+	status = acquire_sem(sSstOperationSemaphore);
+	if (status != B_OK)
+		return status;
+	status = validate_playback_owner_locked(opened);
+	if (status != B_OK) {
+		release_sem(sSstOperationSemaphore);
+		return status;
+	}
+	cleanRestart = sStreamRunning && sSstPipelineStatus == B_OK;
+	/* Retain the running transport until the output's depop has completed. */
+	codecStatus = stop_codec_playback_serialized(device);
+	/*
+	    DROP polls and acknowledges IPCD directly. Remove the period handler
+	    first so it cannot consume the same final notification concurrently.
+	    A later clean restart installs a fresh handler before START.
+	*/
+	teardown_sst_interrupt();
+	status = post_sst_drop_stream_ipc();
+	if (status == B_OK && codecStatus != B_OK)
+		status = codecStatus;
+	if (status == B_OK && cleanRestart) {
+		sSstPipelineAttempted = false;
+		sSstPipelineStatus = B_NO_INIT;
+	} else if (status != B_OK) {
+		sSstPipelineAttempted = true;
+		sSstPipelineStatus = status;
+	}
+	release_sem(sSstOperationSemaphore);
+	return status;
+}
+
+
+static status_t
 terra_sound_write(void* cookie, off_t position, const void* buffer,
 	size_t* _numBytes)
 {
-	(void)cookie;
-	(void)position;
-	(void)buffer;
-	*_numBytes = 0;
-	return B_READ_ONLY_DEVICE;
+	status_t status;
+
+	if (cookie == NULL)
+		return B_BAD_VALUE;
+	if (_numBytes == NULL)
+		return B_BAD_VALUE;
+	if (!sSstOperationLockInitialized) {
+		*_numBytes = 0;
+		return B_NO_INIT;
+	}
+
+	status = acquire_sem(sSstOperationSemaphore);
+	if (status != B_OK) {
+		*_numBytes = 0;
+		return status;
+	}
+
+	status = legacy_write_locked(cookie, position, buffer, _numBytes);
+	release_sem(sSstOperationSemaphore);
+	return status;
 }
 
 
 static status_t
 terra_sound_control(void* cookie, uint32 op, void* arg, size_t length)
 {
-	(void)cookie;
-	(void)op;
-	(void)arg;
-	(void)length;
-	/*
-	    This will become the multi_audio control entry once the Intel SST/LPE
-	    PCM transport exists. Returning B_DEV_INVALID_IOCTL is intentional for
-	    now: a half-present audio node is safer than pretending buffer exchange
-	    is supported before DMA and SSP2 clocks are implemented.
-	*/
-	return B_DEV_INVALID_IOCTL;
+	terra_sound_cookie* opened = static_cast<terra_sound_cookie*>(cookie);
+
+	if (opened == NULL || opened->device == NULL)
+		return B_BAD_VALUE;
+	terra_sound_device* device = opened->device;
+
+	switch (op) {
+		case B_MULTI_GET_DESCRIPTION:
+			if (length < sizeof(multi_description))
+				return B_BAD_VALUE;
+			return terra_multi_get_description(arg);
+		case B_MULTI_GET_ENABLED_CHANNELS:
+			if (length < sizeof(multi_channel_enable))
+				return B_BAD_VALUE;
+			return terra_multi_get_enabled_channels(arg);
+		case B_MULTI_SET_ENABLED_CHANNELS:
+			if (length < sizeof(multi_channel_enable))
+				return B_BAD_VALUE;
+			return terra_multi_set_enabled_channels(arg);
+		case B_MULTI_GET_GLOBAL_FORMAT:
+			if (length < sizeof(multi_format_info))
+				return B_BAD_VALUE;
+			return terra_multi_get_global_format(arg);
+		case B_MULTI_SET_GLOBAL_FORMAT:
+			if (length < sizeof(multi_format_info))
+				return B_BAD_VALUE;
+			return terra_multi_set_global_format(arg);
+		case B_MULTI_LIST_MIX_CONTROLS:
+			if (length < sizeof(multi_mix_control_info))
+				return B_BAD_VALUE;
+			return terra_multi_list_mix_controls(arg);
+		case B_MULTI_GET_BUFFERS:
+			if (length < sizeof(multi_buffer_list))
+				return B_BAD_VALUE;
+			return terra_multi_get_buffers(opened, arg);
+		case B_MULTI_BUFFER_EXCHANGE:
+			if (length < sizeof(multi_buffer_info))
+				return B_BAD_VALUE;
+			return terra_multi_buffer_exchange(opened, arg);
+		case B_MULTI_BUFFER_FORCE_STOP:
+			return terra_multi_force_stop(opened);
+		case TERRA_SOUND_RUN_SPEAKER_SELF_TEST:
+			if (arg != NULL || length != 0)
+				return B_BAD_VALUE;
+			return run_codec_speaker_self_test_serialized(device);
+		case TERRA_SOUND_RUN_SPEAKER_MIXER_BYPASS_TEST:
+			if (arg != NULL || length != 0)
+				return B_BAD_VALUE;
+			return run_codec_speaker_mixer_bypass_test_serialized(device);
+		default:
+			return B_DEV_INVALID_IOCTL;
+	}
 }
 
 
@@ -3901,6 +7114,8 @@ static status_t
 legacy_open(const char* name, uint32 flags, void** _cookie)
 {
 	(void)flags;
+	if (name == NULL || _cookie == NULL)
+		return B_BAD_VALUE;
 	if (strcmp(name, sLegacyDevices[0]) != 0)
 		return B_ENTRY_NOT_FOUND;
 
@@ -3926,19 +7141,27 @@ legacy_free(void* cookie)
 
 
 static status_t
-legacy_read(void* cookie, off_t position, void* buffer, size_t* _numBytes)
+legacy_read_locked(void* cookie, off_t position, void* buffer,
+	size_t* _numBytes)
 {
 	(void)cookie;
-	char report[8192];
+	char* report = sLegacyReport;
+	int reportBytes;
 	size_t reportLength;
 	size_t available;
 	status_t status;
 
 	if (_numBytes == NULL)
 		return B_BAD_VALUE;
+	if (*_numBytes == 0)
+		return B_OK;
+	if (buffer == NULL) {
+		*_numBytes = 0;
+		return B_BAD_VALUE;
+	}
 
-	memset(report, 0, sizeof(report));
-	snprintf(report, sizeof(report),
+	memset(report, 0, TERRA_SST_LEGACY_REPORT_SIZE);
+	reportBytes = snprintf(report, TERRA_SST_LEGACY_REPORT_SIZE,
 		"Terra sound driver\n"
 		"driver_build_tag: " TERRA_SOUND_BUILD_TAG "\n"
 		"devfs_attachment: legacy\n"
@@ -4041,6 +7264,7 @@ legacy_read(void* cookie, off_t position, void* buffer, size_t* _numBytes)
 		"stream_test_buffer: phys=0x%08" B_PRIx32
 		" size=%" B_PRIu32 " fragment=%" B_PRIu32
 		" timestamp=0x%08" B_PRIx32 " alloc_payload=%" B_PRIu32 "\n"
+		"stream_test_state: ssp=%s route=%s allocated=%s running=%s\n"
 		"firmware_copy_totals: iram=%" B_PRIu64 " dram=%" B_PRIu64
 		" ddr=%" B_PRIu64 "\n"
 		"firmware_copy_extents: iram_end=0x%08" B_PRIx32
@@ -4049,7 +7273,7 @@ legacy_read(void* cookie, off_t position, void* buffer, size_t* _numBytes)
 		" skipped=%" B_PRIu64 " last_type=%" B_PRIu32
 		" last_offset=0x%08" B_PRIx32
 		" last_size=%" B_PRIu32 " last_file_offset=%" B_PRIu64 "\n"
-		"pcm_transport: pending Intel SST/LPE support\n",
+		"pcm_transport: Intel SST multi_audio playback\n",
 		TERRASOUND_LPE_SRAM_BASE, TERRASOUND_LPE_SRAM_LENGTH,
 		TERRASOUND_LPE_FW_RESOURCE_INDEX,
 		TERRASOUND_TERRA_LPE_CODEC_CLOCK_NUM,
@@ -4117,6 +7341,10 @@ legacy_read(void* cookie, off_t position, void* buffer, size_t* _numBytes)
 		sLastStreamBufferAddress, sLastStreamBufferSize,
 		sLastStreamFragmentSize, sLastStreamTimestampAddress,
 		sLastStreamAllocPayloadSize,
+		sSstSspConfigured ? "yes" : "no",
+		sSstPlaybackRouted ? "yes" : "no",
+		sStreamAllocated ? "yes" : "no",
+		sStreamRunning ? "yes" : "no",
 		sLastFirmwareIramBytes, sLastFirmwareDramBytes,
 		sLastFirmwareDdrBytes,
 		sLastFirmwareIramEnd, sLastFirmwareDramEnd,
@@ -4125,6 +7353,17 @@ legacy_read(void* cookie, off_t position, void* buffer, size_t* _numBytes)
 		sLastFirmwareZeroFillSkippedBytes,
 		sLastFirmwareZeroFillLastType, sLastFirmwareZeroFillLastOffset,
 		sLastFirmwareZeroFillLastSize, sLastFirmwareZeroFillLastFileOffset);
+	if (reportBytes < 0
+			|| static_cast<size_t>(reportBytes)
+				>= TERRA_SST_LEGACY_REPORT_SIZE) {
+		return B_BUFFER_OVERFLOW;
+	}
+
+	status = terra_sst_lpe_append_report(report,
+		TERRA_SST_LEGACY_REPORT_SIZE);
+	if (status != B_OK)
+		return status;
+
 	/*
 	    Ordinary reads must not map or touch LPE MMIO. A report read should be
 	    safe even when the SST hardware is wedged, powered down, or not fully
@@ -4147,7 +7386,7 @@ legacy_read(void* cookie, off_t position, void* buffer, size_t* _numBytes)
 	if (*_numBytes > available)
 		*_numBytes = available;
 
-	status = user_memcpy(buffer, report + position, *_numBytes);
+	status = terra_copy_to_user(buffer, report + position, *_numBytes);
 	if (status != B_OK) {
 		*_numBytes = 0;
 		return B_BAD_ADDRESS;
@@ -4158,7 +7397,31 @@ legacy_read(void* cookie, off_t position, void* buffer, size_t* _numBytes)
 
 
 static status_t
-legacy_write(void* cookie, off_t position, const void* buffer,
+legacy_read(void* cookie, off_t position, void* buffer, size_t* _numBytes)
+{
+	status_t status;
+
+	if (_numBytes == NULL)
+		return B_BAD_VALUE;
+	if (!sSstOperationLockInitialized) {
+		*_numBytes = 0;
+		return B_NO_INIT;
+	}
+
+	status = acquire_sem(sSstOperationSemaphore);
+	if (status != B_OK) {
+		*_numBytes = 0;
+		return status;
+	}
+
+	status = legacy_read_locked(cookie, position, buffer, _numBytes);
+	release_sem(sSstOperationSemaphore);
+	return status;
+}
+
+
+static status_t
+legacy_write_locked(void* cookie, off_t position, const void* buffer,
 	size_t* _numBytes)
 {
 	(void)cookie;
@@ -4168,11 +7431,18 @@ legacy_write(void* cookie, off_t position, const void* buffer,
 	uint8* kernelFirmware;
 	size_t firmwareSize;
 	uint32 copyFlags;
+	uint32 postBootFlags;
+	bool headerOnly;
 	addr_t bufferAddress;
 	addr_t firmwareAddress;
 
 	if (_numBytes == NULL)
 		return B_BAD_VALUE;
+	/* Raw firmware/IPC diagnostics do not own a verified codec shutdown path. */
+	if (kTerraRt5650SpeakerQuarantined) {
+		*_numBytes = 0;
+		return B_NOT_ALLOWED;
+	}
 
 	kernelFirmware = NULL;
 
@@ -4189,7 +7459,7 @@ legacy_write(void* cookie, off_t position, const void* buffer,
 	    firmware image into kernel-owned memory before parsing or writing any
 	    SST block.
 	*/
-	status = user_memcpy(&request, buffer, sizeof(request));
+	status = terra_copy_from_user(&request, buffer, sizeof(request));
 	if (status != B_OK) {
 		sLastFirmwareCopyStatus = status;
 		*_numBytes = 0;
@@ -4201,14 +7471,46 @@ legacy_write(void* cookie, off_t position, const void* buffer,
 
 	copyFlags = request.flags;
 	firmwareSize = request.firmwareSize;
+	postBootFlags = copyFlags & TERRA_SST_COPY_FLAG_POST_BOOT;
+	headerOnly = postBootFlags != 0 && copyFlags == postBootFlags;
+	if (postBootFlags != 0 && !headerOnly) {
+		sLastFirmwareCopyStatus = B_BAD_VALUE;
+		*_numBytes = 0;
+		return B_BAD_VALUE;
+	}
+
+	if (copyFlags != TERRA_SST_COPY_FLAG_DRY_RUN) {
+		/* A diagnostic reload must not reset DMA owned by Media Server. */
+		if (sStreamAllocated || sStreamRunning) {
+			sLastFirmwareCopyStatus = B_BUSY;
+			*_numBytes = 0;
+			return B_BUSY;
+		}
+		/*
+		    Firmware updates should be blocked unless the LPE resources are
+		    proven to be owned by this platform snapshot. The ownership check
+		    covers both legacy and device-manager attachment paths.
+		*/
+		/*
+		    Firmware init is a synchronous DSP-to-host message polled by the
+		    loader. Installing the runtime handler before that exchange lets a
+		    pending init interrupt race the loader and steal its mailbox.
+		    Validate ownership here, but defer handler installation until
+		    post-boot routing or multi_audio startup.
+		*/
+		status = validate_owned_lpe_resources(NULL);
+		if (status != B_OK) {
+			sLastFirmwareCopyStatus = status;
+			*_numBytes = 0;
+			return status;
+		}
+
+	}
 
 	/*
 	    Handle header-only commands before any firmware allocation.
 	*/
-	if ((copyFlags & (TERRA_SST_COPY_FLAG_CONFIGURE_SSP
-			| TERRA_SST_COPY_FLAG_ROUTE_PLAYBACK
-			| TERRA_SST_COPY_FLAG_ALLOC_STREAM
-			| TERRA_SST_COPY_FLAG_START_STREAM)) != 0) {
+	if (headerOnly) {
 
 		if (firmwareSize != 0 || *_numBytes != sizeof(terra_sst_copy_request)) {
 			sLastFirmwareCopyStatus = B_BAD_VALUE;
@@ -4235,10 +7537,10 @@ legacy_write(void* cookie, off_t position, const void* buffer,
 		return B_BAD_VALUE;
 
 	bufferAddress = reinterpret_cast<addr_t>(buffer);
-	firmwareAddress = bufferAddress + sizeof(terra_sst_copy_request);
-	if (firmwareAddress < bufferAddress)
+	if (sizeof(terra_sst_copy_request) > ~bufferAddress)
 		return B_BAD_VALUE;
 
+	firmwareAddress = bufferAddress + sizeof(terra_sst_copy_request);
 	firmware = reinterpret_cast<const uint8*>(firmwareAddress);
 	kernelFirmware = static_cast<uint8*>(malloc(firmwareSize));
 	if (kernelFirmware == NULL) {
@@ -4246,8 +7548,14 @@ legacy_write(void* cookie, off_t position, const void* buffer,
 		*_numBytes = 0;
 		return B_NO_MEMORY;
 	}
+	if (reinterpret_cast<addr_t>(kernelFirmware) < TERRA_KERNEL_BASE) {
+		free(kernelFirmware);
+		sLastFirmwareCopyStatus = B_BAD_ADDRESS;
+		*_numBytes = 0;
+		return B_BAD_ADDRESS;
+	}
 
-	status = user_memcpy(kernelFirmware, firmware, firmwareSize);
+	status = terra_copy_from_user(kernelFirmware, firmware, firmwareSize);
 	if (status != B_OK) {
 		free(kernelFirmware);
 		sLastFirmwareCopyStatus = status;
@@ -4280,6 +7588,31 @@ legacy_write(void* cookie, off_t position, const void* buffer,
 	}
 
 	return B_OK;
+}
+
+
+static status_t
+legacy_write(void* cookie, off_t position, const void* buffer,
+	size_t* _numBytes)
+{
+	status_t status;
+
+	if (_numBytes == NULL)
+		return B_BAD_VALUE;
+	if (!sSstOperationLockInitialized) {
+		*_numBytes = 0;
+		return B_NO_INIT;
+	}
+
+	status = acquire_sem(sSstOperationSemaphore);
+	if (status != B_OK) {
+		*_numBytes = 0;
+		return status;
+	}
+
+	status = legacy_write_locked(cookie, position, buffer, _numBytes);
+	release_sem(sSstOperationSemaphore);
+	return status;
 }
 
 
@@ -4318,6 +7651,26 @@ init_hardware(void)
 extern "C" status_t
 init_driver(void)
 {
+	status_t status;
+
+	/*
+	    The legacy devfs loader calls these entry points directly and does not
+	    populate module_dependencies[]. Hold an explicit reference so report
+	    and firmware requests can safely call the standalone LPE owner.
+	*/
+	status = terra_sst_lpe_acquire_legacy_resource();
+	if (status != B_OK) {
+		dprintf(DRIVER_NAME ": cannot acquire LPE resource module: 0x%08"
+			B_PRIx32 "\n", static_cast<uint32>(status));
+		return status;
+	}
+
+	status = initialize_sst_operation_lock();
+	if (status != B_OK) {
+		terra_sst_lpe_release_legacy_resource();
+		return status;
+	}
+
 	return B_OK;
 }
 
@@ -4325,8 +7678,44 @@ init_driver(void)
 extern "C" void
 uninit_driver(void)
 {
-	unmap_sst_firmware_memory();
+	status_t lockStatus;
+	bool dspResetRequired;
+	bool releaseStreamArea;
+
+	if (!sSstOperationLockInitialized)
+		return;
+
+	lockStatus = acquire_sem(sSstOperationSemaphore);
+	if (lockStatus != B_OK)
+		return;
+
+	dspResetRequired = sSstRuntimeState >= TERRA_SST_STATE_FIRMWARE_RUNNING
+		|| sStreamAllocated || sStreamRunning;
+	releaseStreamArea = !sStreamAllocated && !sStreamRunning;
+	if (dspResetRequired) {
+		if (reset_sst_dsp_for_firmware_copy() == B_OK) {
+			sSstRuntimeState = TERRA_SST_STATE_RESET;
+			releaseStreamArea = true;
+		} else if (sStreamAllocated || sStreamRunning) {
+			releaseStreamArea = false;
+		}
+	}
+
+	/*
+	    Never free a buffer that the DSP may still be using for DMA. If the
+	    reset cannot be proved, retaining the area is safer than returning its
+	    pages to the kernel allocator while the hardware still has the address.
+	*/
+	if (releaseStreamArea)
+		release_stream_buffer();
+
+	teardown_sst_interrupt();
 	free_cached_firmware();
+	release_sem(sSstOperationSemaphore);
+	delete_sem(sSstOperationSemaphore);
+	sSstOperationSemaphore = -1;
+	sSstOperationLockInitialized = false;
+	terra_sst_lpe_release_legacy_resource();
 }
 
 
@@ -4357,13 +7746,15 @@ terra_sound_support(device_node* parent)
 	const char* bus = NULL;
 	const char* hid = NULL;
 	uint16 i2cAddress = 0;
+	if (parent == NULL || sDeviceManager == NULL)
+		return -1.0f;
 
 	if (sDeviceManager->get_attr_string(parent, B_DEVICE_BUS, &bus, false)
 			!= B_OK) {
 		return -1.0f;
 	}
 
-	if (strcmp(bus, "i2c") != 0)
+	if (bus == NULL || strcmp(bus, "i2c") != 0)
 		return 0.0f;
 
 	if (sDeviceManager->get_attr_string(parent, ACPI_DEVICE_HID_ITEM, &hid,
@@ -4371,7 +7762,7 @@ terra_sound_support(device_node* parent)
 		return 0.0f;
 	}
 
-	if (strcmp(hid, TERRASOUND_CODEC_HID) != 0)
+	if (hid == NULL || strcmp(hid, TERRASOUND_CODEC_HID) != 0)
 		return 0.0f;
 
 	if (sDeviceManager->get_attr_uint16(parent, I2C_DEVICE_SLAVE_ADDR_ITEM,
@@ -4403,6 +7794,8 @@ static status_t
 terra_sound_register_device(device_node* node)
 {
 	device_attr attrs[4];
+	if (node == NULL || sDeviceManager == NULL)
+		return B_BAD_VALUE;
 
 	attrs[0] = make_string_device_attr(B_DEVICE_PRETTY_NAME,
 		"Terra RT5650 sound");
@@ -4415,19 +7808,132 @@ terra_sound_register_device(device_node* node)
 }
 
 
+/* ------------------------------------------------------------------------- */
+/* Polled RT5650 jack worker                                                 */
+/* ------------------------------------------------------------------------- */
+
+static int32
+terra_sound_jack_worker(void* cookie)
+{
+	terra_sound_device* device = static_cast<terra_sound_device*>(cookie);
+	status_t lastLoggedStatus = B_OK;
+
+	if (device == NULL)
+		return B_BAD_VALUE;
+
+	while (atomic_get(&device->jackWorkerStop) == 0) {
+		bool changed = false;
+		status_t status;
+
+		snooze(TERRA_CODEC_JACK_POLL_INTERVAL_US);
+		if (atomic_get(&device->jackWorkerStop) != 0)
+			break;
+
+		status = acquire_sem(device->codecSemaphore);
+		if (status != B_OK) {
+			device->jackWorkerStatus = status;
+			break;
+		}
+
+		if (!device->codec.playbackEnabled) {
+			device->jackWorkerStatus = B_OK;
+			release_sem(device->codecSemaphore);
+			continue;
+		}
+
+		device->jackPollCount++;
+		status = terra_rt5650_update_output(&device->codec, &changed);
+		device->jackWorkerStatus = status;
+		if (changed) {
+			dprintf(DRIVER_NAME ": jack route changed to %s after poll %"
+				B_PRIu32 "\n",
+				codec_output_route_name(device->codec.outputRoute),
+				device->jackPollCount);
+		} else if (status != B_OK && status != lastLoggedStatus) {
+			dprintf(DRIVER_NAME ": jack poll failed with status 0x%08"
+				B_PRIx32 ", register 0x%02" B_PRIx8 "\n",
+				static_cast<uint32>(status), device->codec.lastRegister);
+		}
+		lastLoggedStatus = status;
+		release_sem(device->codecSemaphore);
+	}
+
+	return B_OK;
+}
+
+
+static status_t
+start_jack_worker(terra_sound_device* device)
+{
+	status_t status;
+
+	if (device == NULL || device->codecSemaphore < B_OK)
+		return B_BAD_VALUE;
+	if (device->jackWorkerThread >= B_OK)
+		return B_OK;
+
+	atomic_set(&device->jackWorkerStop, 0);
+	device->jackWorkerThread = spawn_kernel_thread(terra_sound_jack_worker,
+		"terra_sound jack poll", B_LOW_PRIORITY, device);
+	if (device->jackWorkerThread < B_OK)
+		return device->jackWorkerThread;
+
+	status = resume_thread(device->jackWorkerThread);
+	if (status != B_OK) {
+		atomic_set(&device->jackWorkerStop, 1);
+		kill_thread(device->jackWorkerThread);
+		device->jackWorkerThread = -1;
+		return status;
+	}
+
+	device->jackWorkerStatus = B_OK;
+	return B_OK;
+}
+
+
+static status_t
+stop_jack_worker(terra_sound_device* device)
+{
+	status_t threadResult;
+	status_t status;
+
+	if (device == NULL)
+		return B_BAD_VALUE;
+	if (device->jackWorkerThread < B_OK)
+		return B_OK;
+
+	atomic_set(&device->jackWorkerStop, 1);
+	status = wait_for_thread(device->jackWorkerThread, &threadResult);
+	device->jackWorkerThread = -1;
+	if (status != B_OK)
+		return status;
+
+	return threadResult;
+}
+
+
 static status_t
 terra_sound_init_driver(device_node* node, void** _cookie)
 {
 	terra_sound_device* device;
 	device_node* parent;
+	i2c_device_interface* i2c;
+	i2c_device i2cCookie;
 	status_t status;
+	uint16 i2cAddress;
+	if (node == NULL || _cookie == NULL || sDeviceManager == NULL)
+		return B_BAD_VALUE;
 
 	device = static_cast<terra_sound_device*>(calloc(1, sizeof(*device)));
 	if (device == NULL)
 		return B_NO_MEMORY;
 
 	device->node = node;
-	device->i2cAddress = TERRASOUND_CODEC_ADDR;
+	device->codecSemaphore = -1;
+	device->jackWorkerThread = -1;
+	device->jackWorkerStatus = B_NO_INIT;
+	i2c = NULL;
+	i2cAddress = TERRASOUND_CODEC_ADDR;
 
 	parent = sDeviceManager->get_parent_node(node);
 	if (parent == NULL) {
@@ -4436,12 +7942,12 @@ terra_sound_init_driver(device_node* node, void** _cookie)
 	}
 
 	if (sDeviceManager->get_attr_uint16(parent, I2C_DEVICE_SLAVE_ADDR_ITEM,
-			&device->i2cAddress, false) != B_OK) {
-		device->i2cAddress = TERRASOUND_CODEC_ADDR;
+			&i2cAddress, false) != B_OK) {
+		i2cAddress = TERRASOUND_CODEC_ADDR;
 	}
 
 	status = sDeviceManager->get_driver(parent,
-		reinterpret_cast<driver_module_info**>(&device->i2c), &device->i2cCookie);
+		reinterpret_cast<driver_module_info**>(&i2c), &i2cCookie);
 	sDeviceManager->put_node(parent);
 
 	if (status != B_OK) {
@@ -4449,16 +7955,57 @@ terra_sound_init_driver(device_node* node, void** _cookie)
 		return status;
 	}
 
-	status = rt5650_confirm(device);
-	if (status != B_OK) {
-		dprintf(DRIVER_NAME ": codec ID check failed during attach: %"
-			B_PRId32 "\n", status);
+	terra_rt5650_bind(&device->codec, i2c, i2cCookie, i2cAddress);
+	device->codecSemaphore = create_sem(1, "terra RT5650 codec");
+	if (device->codecSemaphore < B_OK) {
+		status = device->codecSemaphore;
 		free(device);
 		return status;
 	}
 
+	status = stop_codec_playback_serialized(device);
+	if (status != B_OK) {
+		dprintf(DRIVER_NAME ": codec quiesce failed during attach: %"
+			B_PRId32 "\n", status);
+		delete_sem(device->codecSemaphore);
+		free(device);
+		return status;
+	}
+
+	status = start_jack_worker(device);
+	if (status != B_OK) {
+		delete_sem(device->codecSemaphore);
+		free(device);
+		return status;
+	}
+
+	status = initialize_sst_operation_lock();
+	if (status != B_OK) {
+		stop_jack_worker(device);
+		delete_sem(device->codecSemaphore);
+		free(device);
+		return status;
+	}
+	status = acquire_sem(sSstOperationSemaphore);
+	if (status != B_OK) {
+		stop_jack_worker(device);
+		delete_sem(device->codecSemaphore);
+		free(device);
+		return status;
+	}
+	if (sResetCodecDevice != NULL) {
+		release_sem(sSstOperationSemaphore);
+		stop_jack_worker(device);
+		delete_sem(device->codecSemaphore);
+		free(device);
+		return B_BUSY;
+	}
+	sResetCodecDevice = device;
+	sDeviceModuleRuntime = true;
+	release_sem(sSstOperationSemaphore);
+
 	dprintf(DRIVER_NAME ": attached RT5650 at I2C address 0x%02"
-		B_PRIx16 "\n", device->i2cAddress);
+		B_PRIx16 "\n", device->codec.address);
 
 	*_cookie = device;
 	return B_OK;
@@ -4469,6 +8016,56 @@ static void
 terra_sound_uninit_driver(void* cookie)
 {
 	terra_sound_device* device = static_cast<terra_sound_device*>(cookie);
+	status_t lockStatus;
+	bool releaseStreamArea;
+
+	/*
+	    Stop and join the only codec-only caller before taking the SST lock.
+	    This mirrors Linux cancel_delayed_work_sync() and prevents the worker
+	    from observing a freed codec or semaphore during driver teardown.
+	*/
+	stop_jack_worker(device);
+
+	releaseStreamArea = !sStreamAllocated && !sStreamRunning;
+	if (sSstOperationLockInitialized) {
+		lockStatus = acquire_sem(sSstOperationSemaphore);
+		if (lockStatus != B_OK) {
+			/* Retain the binding rather than leave a dangling reset-guard pointer. */
+			dprintf(DRIVER_NAME ": teardown lock failed; retaining codec state: %"
+				B_PRId32 "\n", lockStatus);
+			return;
+		}
+		if (lockStatus == B_OK) {
+			shutdown_playback_locked(device);
+
+			if (sSstRuntimeState >= TERRA_SST_STATE_FIRMWARE_RUNNING
+					|| sStreamAllocated || sStreamRunning) {
+				if (reset_sst_dsp_for_firmware_copy() == B_OK) {
+					sSstRuntimeState = TERRA_SST_STATE_RESET;
+					sStreamAllocated = false;
+					sStreamRunning = false;
+					releaseStreamArea = true;
+				}
+			}
+
+			teardown_sst_interrupt();
+			if (releaseStreamArea)
+				release_stream_buffer();
+			free_cached_firmware();
+			sResetCodecDevice = NULL;
+			release_sem(sSstOperationSemaphore);
+		}
+
+		delete_sem(sSstOperationSemaphore);
+		sSstOperationSemaphore = -1;
+		sSstOperationLockInitialized = false;
+	}
+
+	sDeviceModuleRuntime = false;
+	if (device != NULL && device->codecSemaphore >= B_OK) {
+		delete_sem(device->codecSemaphore);
+		device->codecSemaphore = -1;
+	}
 	free(device);
 }
 
@@ -4478,6 +8075,7 @@ terra_sound_register_child_devices(void* cookie)
 {
 	terra_sound_device* device = static_cast<terra_sound_device*>(cookie);
 	int32 id;
+	int written;
 	char path[B_DEV_NAME_LENGTH];
 
 	if (device == NULL)
@@ -4487,7 +8085,11 @@ terra_sound_register_child_devices(void* cookie)
 	if (id < 0)
 		return id;
 
-	snprintf(path, sizeof(path), DEVICE_PATH_FORMAT, static_cast<uint32>(id));
+	written = snprintf(path, sizeof(path), DEVICE_PATH_FORMAT,
+		static_cast<uint32>(id));
+	if (written < 0 || static_cast<size_t>(written) >= sizeof(path))
+		return B_BUFFER_OVERFLOW;
+
 	return sDeviceManager->publish_device(device->node, path,
 		DEVICE_MODULE_NAME);
 }
@@ -4514,6 +8116,8 @@ static driver_module_info sTerraSoundDriverModule = {
 
 module_dependency module_dependencies[] = {
 	{ B_DEVICE_MANAGER_MODULE_NAME, reinterpret_cast<module_info**>(&sDeviceManager) },
+	{ TERRA_SST_LPE_RESOURCE_MODULE_NAME,
+		reinterpret_cast<module_info**>(&gTerraSstLpeResource) },
 	{}
 };
 
@@ -4525,12 +8129,3 @@ module_info* modules[] = {
 };
 
 /* end of TerraSound.cpp */
-
-
-
-
-
-
-
-
-

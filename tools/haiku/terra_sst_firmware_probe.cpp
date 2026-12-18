@@ -123,7 +123,7 @@ checked_advance(size_t cursor, size_t amount, size_t limit, size_t* next)
 static int
 parse_firmware(const uint8_t* data, size_t size)
 {
-	const terra_sst_fw_header* header;
+	terra_sst_fw_header header;
 	size_t cursor;
 	uint64_t iramBytes = 0;
 	uint64_t dramBytes = 0;
@@ -140,30 +140,30 @@ parse_firmware(const uint8_t* data, size_t size)
 		return 1;
 	}
 
-	header = (const terra_sst_fw_header*)data;
-	if (memcmp(header->signature, TERRASST_FW_SIGNATURE, 4) != 0) {
+	memcpy(&header, data, sizeof(header));
+	if (memcmp(header.signature, TERRASST_FW_SIGNATURE, 4) != 0) {
 		fprintf(stderr, "firmware signature is not $SST\n");
 		return 1;
 	}
 
-	if (size != (size_t)header->fileSize + sizeof(terra_sst_fw_header)) {
+	if (size - sizeof(terra_sst_fw_header) != header.fileSize) {
 		fprintf(stderr,
 			"firmware size mismatch: file=%zu header_payload=%u\n",
-			size, header->fileSize);
+			size, header.fileSize);
 		return 1;
 	}
 
 	printf("Terra SST firmware probe\n");
-	printf("signature: %.4s\n", header->signature);
-	printf("file_size: %u\n", header->fileSize);
-	printf("modules: %u\n", header->modules);
-	printf("file_format: %u\n", header->fileFormat);
+	printf("signature: %.4s\n", header.signature);
+	printf("file_size: %u\n", header.fileSize);
+	printf("modules: %u\n", header.modules);
+	printf("file_format: %u\n", header.fileFormat);
 
 	cursor = sizeof(terra_sst_fw_header);
 
-	for (uint32_t moduleIndex = 0; moduleIndex < header->modules;
+	for (uint32_t moduleIndex = 0; moduleIndex < header.modules;
 			moduleIndex++) {
-		const terra_sst_module_header* module;
+		terra_sst_module_header module;
 		size_t moduleStart;
 		size_t modulePayloadStart;
 		size_t moduleEnd;
@@ -177,14 +177,14 @@ parse_firmware(const uint8_t* data, size_t size)
 			return 1;
 		}
 
-		module = (const terra_sst_module_header*)(data + moduleStart);
+		memcpy(&module, data + moduleStart, sizeof(module));
 		/*
 		    Linux logs the module signature but does not reject alternate
 		    values here. The Braswell image starts the module with "$SST",
 		    so the safe rule is to bounds-check the record and report what
 		    the firmware actually says.
 		*/
-		if (!checked_advance(modulePayloadStart, module->moduleSize, size,
+		if (!checked_advance(modulePayloadStart, module.moduleSize, size,
 				&moduleEnd)) {
 			fprintf(stderr, "module %u extends past firmware\n",
 				moduleIndex);
@@ -192,14 +192,14 @@ parse_firmware(const uint8_t* data, size_t size)
 		}
 
 		printf("module %u: signature=%.4s size=%u blocks=%u type=%u "
-			"entry=0x%08x\n", moduleIndex, module->signature,
-			module->moduleSize, module->blocks, module->type,
-			module->entryPoint);
+			"entry=0x%08x\n", moduleIndex, module.signature,
+			module.moduleSize, module.blocks, module.type,
+			module.entryPoint);
 
 		blockCursor = modulePayloadStart;
-		for (uint32_t blockIndex = 0; blockIndex < module->blocks;
+		for (uint32_t blockIndex = 0; blockIndex < module.blocks;
 				blockIndex++) {
-			const terra_sst_block_info* block;
+			terra_sst_block_info block;
 			size_t payloadStart;
 			size_t payloadEnd;
 
@@ -210,8 +210,8 @@ parse_firmware(const uint8_t* data, size_t size)
 				return 1;
 			}
 
-			block = (const terra_sst_block_info*)(data + blockCursor);
-			if (!checked_advance(payloadStart, block->size, moduleEnd,
+			memcpy(&block, data + blockCursor, sizeof(block));
+			if (!checked_advance(payloadStart, block.size, moduleEnd,
 					&payloadEnd)) {
 				fprintf(stderr, "module %u block %u payload is truncated\n",
 					moduleIndex, blockIndex);
@@ -219,24 +219,24 @@ parse_firmware(const uint8_t* data, size_t size)
 			}
 
 			printf("  block %u: type=%u(%s) size=%u ram_offset=0x%08x\n",
-				blockIndex, block->type, ram_type_name(block->type),
-				block->size, block->ramOffset);
+				blockIndex, block.type, ram_type_name(block.type),
+				block.size, block.ramOffset);
 
-			switch (block->type) {
+			switch (block.type) {
 				case TERRASST_RAM_IRAM:
-					iramBytes += block->size;
-					if (block->ramOffset + block->size > iramEnd)
-						iramEnd = block->ramOffset + block->size;
+					iramBytes += block.size;
+					if (block.ramOffset + block.size > iramEnd)
+						iramEnd = block.ramOffset + block.size;
 					break;
 				case TERRASST_RAM_DRAM:
-					dramBytes += block->size;
-					if (block->ramOffset + block->size > dramEnd)
-						dramEnd = block->ramOffset + block->size;
+					dramBytes += block.size;
+					if (block.ramOffset + block.size > dramEnd)
+						dramEnd = block.ramOffset + block.size;
 					break;
 				case TERRASST_RAM_DDR:
-					ddrBytes += block->size;
-					if (block->ramOffset + block->size > ddrEnd)
-						ddrEnd = block->ramOffset + block->size;
+					ddrBytes += block.size;
+					if (block.ramOffset + block.size > ddrEnd)
+						ddrEnd = block.ramOffset + block.size;
 					break;
 				default:
 					break;
@@ -256,8 +256,9 @@ parse_firmware(const uint8_t* data, size_t size)
 		printf("trailing_firmware_bytes: %zu\n", size - cursor);
 
 	printf("copy_totals: iram=%llu dram=%llu ddr=%llu\n",
-		(unsigned long long)iramBytes, (unsigned long long)dramBytes,
-		(unsigned long long)ddrBytes);
+		static_cast<unsigned long long>(iramBytes),
+		static_cast<unsigned long long>(dramBytes),
+		static_cast<unsigned long long>(ddrBytes));
 	printf("copy_extents: iram_end=0x%08x dram_end=0x%08x "
 		"ddr_end=0x%08x\n", iramEnd, dramEnd, ddrEnd);
 
@@ -301,30 +302,38 @@ main(int argc, char** argv)
 		return 1;
 	}
 
+	/* Reject empty/truncated containers before allocation and byte access. */
+	if (static_cast<uintmax_t>(fileSize) < sizeof(terra_sst_fw_header)
+			|| static_cast<uintmax_t>(fileSize) > SIZE_MAX) {
+		fprintf(stderr, "invalid firmware size: %ld\n", fileSize);
+		fclose(file);
+		return 1;
+	}
+
 	if (fseek(file, 0, SEEK_SET) != 0) {
 		perror("fseek");
 		fclose(file);
 		return 1;
 	}
 
-	data = (uint8_t*)malloc((size_t)fileSize);
-	if (data == NULL && fileSize != 0) {
+	data = static_cast<uint8_t*>(malloc(static_cast<size_t>(fileSize)));
+	if (data == NULL) {
 		fprintf(stderr, "unable to allocate %ld bytes\n", fileSize);
 		fclose(file);
 		return 1;
 	}
 
-	bytesRead = fread(data, 1, (size_t)fileSize, file);
+	bytesRead = fread(data, 1, static_cast<size_t>(fileSize), file);
 	fclose(file);
 
-	if (bytesRead != (size_t)fileSize) {
+	if (bytesRead != static_cast<size_t>(fileSize)) {
 		fprintf(stderr, "short read: got %zu expected %ld\n", bytesRead,
 			fileSize);
 		free(data);
 		return 1;
 	}
 
-	result = parse_firmware(data, (size_t)fileSize);
+	result = parse_firmware(data, static_cast<size_t>(fileSize));
 	free(data);
 	return result;
 }

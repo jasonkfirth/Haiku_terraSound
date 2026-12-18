@@ -23,26 +23,40 @@
 #
 
 param(
-    [string]$HostName = "192.168.250.3",
+    [string]$HostName = "192.168.250.182",
     [string]$UserName = "user",
-    [string]$Password = "reddie"
+    [Security.SecureString]$Password
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+
+# Accept SecureString at the public boundary; legacy FTP/Telnet requires
+# plaintext only when constructing the transport input. The environment
+# variable remains the default for unattended local sessions.
+$plainPassword = if ($null -ne $Password) {
+    [Net.NetworkCredential]::new("", $Password).Password
+} else {
+    $env:HAIKU_TELNET_PASSWORD
+}
+
+if ([string]::IsNullOrEmpty($plainPassword)) {
+    throw "Set HAIKU_TELNET_PASSWORD for the target session."
+}
 
 $repoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
 $source = Resolve-Path (Join-Path $repoRoot "tools/haiku/terra_lpe_acpi_probe.cpp")
 
 $ftpScript = @"
 open $HostName
-user $UserName $Password
+user $UserName $plainPassword
 binary
 put "$source" /boot/home/terra_lpe_acpi_probe.cpp
 quit
 "@
 
 $ftpScript | ftp -n | Out-Host
+if ($LASTEXITCODE -ne 0) { throw "Target transport failed: $LASTEXITCODE" }
 
 function Send-TelnetText {
     param(
@@ -101,6 +115,7 @@ function Read-TelnetText {
             try {
                 $Stream.Write($reply, 0, $reply.Length)
             } catch {
+                Write-Verbose "Telnet negotiation reply failed."
             }
         } elseif ($byte -ne 0) {
             [void]$output.Append([char]$byte)
@@ -121,7 +136,7 @@ try {
     [void]$result.Append((Read-TelnetText $stream 1200))
     Send-TelnetText $stream "$UserName`r`n"
     [void]$result.Append((Read-TelnetText $stream 800))
-    Send-TelnetText $stream "$Password`r`n"
+    Send-TelnetText $stream "$plainPassword`r`n"
     [void]$result.Append((Read-TelnetText $stream 1500))
 
     $commands = @(

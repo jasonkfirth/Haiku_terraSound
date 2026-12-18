@@ -28,9 +28,8 @@
 import argparse
 import collections
 import hashlib
-from pathlib import Path
 import struct
-
+from pathlib import Path
 
 # ---------------------------------------------------------------------------
 # Firmware layouts
@@ -48,15 +47,15 @@ RAM_NAMES = {
 }
 
 DSP_BASES = {
-	1: 0xff2c0000,
-	2: 0xff300000,
-	5: 0xc0000000,
+    1: 0xff2c0000,
+    2: 0xff300000,
+    5: 0xc0000000,
 }
 
 DRAM_FAULT_WINDOWS = (
-	("confirmed-1", 0x0000a120, 0x00001000),
-	("confirmed-2", 0x00016120, 0x00001000),
-	("predicted-3", 0x00022120, 0x00001000),
+    ("confirmed-1", 0x0000a120, 0x00001000),
+    ("confirmed-2", 0x00016120, 0x00001000),
+    ("predicted-3", 0x00022120, 0x00001000),
 )
 
 
@@ -69,7 +68,10 @@ def access_size(payload_size):
 
 
 def iter_blocks(data):
-    signature, file_size, module_count, file_format, *reserved = \
+    if len(data) < FW_HEADER.size:
+        raise ValueError("firmware header is truncated")
+
+    signature, file_size, module_count, _file_format, *_reserved = \
         FW_HEADER.unpack_from(data, 0)
 
     if signature != b"$SST":
@@ -84,7 +86,7 @@ def iter_blocks(data):
         if module_start > len(data) - MODULE_HEADER.size:
             raise ValueError("module header extends beyond firmware")
 
-        module_signature, module_size, block_count, module_type, entry = \
+        _module_signature, module_size, block_count, _module_type, _entry = \
             MODULE_HEADER.unpack_from(data, module_start)
         module_payload = module_start + MODULE_HEADER.size
         module_end = module_payload + module_size

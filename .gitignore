@@ -1,4 +1,5 @@
 # Project: Haiku Terra Sound
+# File: .gitignore
 #
 # Purpose:
 #   Keep local build artifacts and tool output out of source control.
@@ -7,6 +8,7 @@
 #   - Ignore host and VM temporary build output directories
 #   - Ignore produced binaries, packages, logs, and cache files
 #   - Ignore editor/temp artifacts
+#   - Keep device captures, local connection files, and research checkouts private
 #
 # This file intentionally does NOT contain:
 #   - source exclusions
@@ -24,6 +26,20 @@
 /third_party/upstream/buildtools/
 /third_party/upstream/haiku/generated/
 /third_party/upstream/haiku/build/
+/third_party/chromeos_board_overlays/
+/third_party/linux_audio/chromeos-3.18-src/
+/third_party/linux_audio/chromeos-r52-coreboot/
+/third_party/linux_audio/chromeos-r52-depthcharge/
+/third_party/linux_audio/chromeos-r52-kernel/
+/third_party/linux_audio/linux-v4.9-src/
+/third_party/linux_firmware/intel/
+/third_party/linux_firmware/WHENCE
+
+# Keep firmware research outputs local. The driver does not read these files.
+/docs/fw_sst_22a8_analysis.md
+/docs/fw_sst_22a8_binary_deep_dive.txt
+/docs/fw_sst_22a8_disassembly_notes.md
+/docs/fw_sst_22a8_reference_map.md
 
 # Keep generated build directories from local configure/bootstrap runs.
 /third_party/upstream/haiku/generated.*/*
@@ -49,7 +65,49 @@
 *.rpm
 *.txz
 
+# Local device captures can contain host details or room audio.
+/diagnostics/*.txt
+/diagnostics/*.wav
+/diagnostics/*.png
+/diagnostics/iceweasel/*.png
+/cppcheck_report.txt
+/cppcheck_report_v[0-9]*.txt
+
+# Work on other Terra subsystems and local Haiku administration.
+/config/firefox/
+/config/iceweasel/
+/config/haiku/terra-emmc-virtual_memory
+/diagnostics/iceweasel/
+/diagnostics/haiku_lockup_readonly_20260904.sh
+/docs/browser_memory_setup_20260912.md
+/docs/haiku_beta6_upgrade_audit.md
+/haiku_overlay/src/add-ons/kernel/drivers/bluetooth/
+/patches/haiku/hrev59869-vmcache-delete-modified-page.patch
+/scripts/capture_haiku_vnc.ps1
+/scripts/haiku_ftp_log_probe.ps1
+/tests/test_vnc_helpers.ps1
+/tools/haiku/kernel_debug_config.h
+/tools/haiku/terra_bluetooth_*
+/tools/haiku/terra_browser_memory_setup.sh
+/tools/haiku/terra_emmc_sync.sh
+/tools/haiku/terra_vncserver_start.sh
+
+# Local connection settings and private keys.
+/plink_cmd.txt
+.env
+.env.*
+!.env.example
+*.ppk
+*.key
+id_rsa
+id_ed25519
+
 # Temporary and cache files.
+__pycache__/
+.ruff_cache/
+.pytest_cache/
+.DS_Store
+Thumbs.db
 *.cache
 *.dmp
 *.log

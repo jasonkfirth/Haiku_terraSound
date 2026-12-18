@@ -30,9 +30,8 @@ import argparse
 import collections
 import hashlib
 import math
-from pathlib import Path
 import struct
-
+from pathlib import Path
 
 # ---------------------------------------------------------------------------
 # Firmware layouts
@@ -93,6 +92,9 @@ def safe_ascii(payload):
 
 
 def iter_blocks(data):
+    if len(data) < FW_HEADER.size:
+        raise ValueError("firmware header is truncated")
+
     signature, file_size, module_count, file_format, *reserved = \
         FW_HEADER.unpack_from(data, 0)
 

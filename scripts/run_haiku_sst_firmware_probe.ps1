@@ -23,11 +23,19 @@
 
 $ErrorActionPreference = 'Stop'
 
-$TargetHost = '192.168.250.3'
+$TargetHost = '192.168.250.182'
 $TargetUser = 'user'
-$TargetPassword = 'reddie'
+$TargetPassword = $env:HAIKU_TELNET_PASSWORD
 
-$LocalProbe = 'c:\Nextcloud\Haiku_terraSound\tools\haiku\terra_sst_firmware_probe.cpp'
+if ([string]::IsNullOrEmpty($TargetPassword)) {
+    throw 'Set HAIKU_TELNET_PASSWORD for the target session.'
+}
+
+$LocalProbe = Join-Path (Split-Path -Parent $PSScriptRoot) `
+    'tools\haiku\terra_sst_firmware_probe.cpp'
+if (-not (Test-Path -LiteralPath $LocalProbe -PathType Leaf)) {
+    throw "Terra SST firmware probe source is missing: $LocalProbe"
+}
 $RemoteProbe = '/boot/home/terra_sst_firmware_probe.cpp'
 $RemoteBinary = '/boot/home/terra_sst_firmware_probe'
 $RemoteFirmware = '/boot/home/config/non-packaged/data/firmware/intel/fw_sst_22a8.bin'
@@ -49,7 +57,7 @@ quit
 }
 
 
-function Invoke-TerraTelnetCommands
+function Invoke-TerraTelnetCommand
 {
     param([string[]]$Commands)
 
@@ -125,7 +133,7 @@ function Invoke-TerraTelnetCommands
 
 Invoke-TerraFtpUpload
 
-Invoke-TerraTelnetCommands @(
+Invoke-TerraTelnetCommand @(
     "g++ -Wall -Wextra -o $RemoteBinary $RemoteProbe",
     "$RemoteBinary $RemoteFirmware"
 )

@@ -29,9 +29,8 @@ import argparse
 import collections
 import hashlib
 import math
-from pathlib import Path
 import struct
-
+from pathlib import Path
 
 # ---------------------------------------------------------------------------
 # Firmware layouts
@@ -86,7 +85,10 @@ def overlaps(start, size, window_start, window_size):
 
 
 def iter_blocks(data):
-    signature, file_size, module_count, file_format, *reserved = \
+    if len(data) < FW_HEADER.size:
+        raise ValueError("firmware header is truncated")
+
+    signature, file_size, module_count, _file_format, *_reserved = \
         FW_HEADER.unpack_from(data, 0)
 
     if signature != b"$SST":
@@ -98,10 +100,15 @@ def iter_blocks(data):
     cursor = FW_HEADER.size
     for module_index in range(module_count):
         module_start = cursor
+        if module_start > len(data) - MODULE_HEADER.size:
+            raise ValueError("module header extends beyond firmware")
+
         module_signature, module_size, block_count, module_type, entry = \
             MODULE_HEADER.unpack_from(data, module_start)
         module_payload = module_start + MODULE_HEADER.size
         module_end = module_payload + module_size
+        if module_end > len(data):
+            raise ValueError("module payload extends beyond firmware")
 
         yield {
             "kind": "module",
@@ -119,10 +126,16 @@ def iter_blocks(data):
         block_cursor = module_payload
         for block_index in range(block_count):
             block_header = block_cursor
+            if block_header > module_end - BLOCK_INFO.size:
+                raise ValueError("block header extends beyond module")
+
             block_type, block_size, ram_offset, reserved_word = \
                 BLOCK_INFO.unpack_from(data, block_header)
             payload_start = block_header + BLOCK_INFO.size
             payload_end = payload_start + block_size
+            if payload_end > module_end:
+                raise ValueError("block payload extends beyond module")
+
             payload = data[payload_start:payload_end]
             rounded_size = access_size(block_size)
 
@@ -147,7 +160,13 @@ def iter_blocks(data):
 
             block_cursor = payload_end
 
+        if block_cursor != module_end:
+            raise ValueError("module block walk did not end on module boundary")
+
         cursor = module_end
+
+    if cursor != len(data):
+        raise ValueError("module walk did not end on firmware boundary")
 
 
 # ---------------------------------------------------------------------------
@@ -156,6 +175,7 @@ def iter_blocks(data):
 
 def print_report(path):
     data = path.read_bytes()
+    items = list(iter_blocks(data))
     signature, file_size, module_count, file_format, *reserved = \
         FW_HEADER.unpack_from(data, 0)
 
@@ -173,7 +193,7 @@ def print_report(path):
     print()
 
     blocks = []
-    for item in iter_blocks(data):
+    for item in items:
         if item["kind"] == "module":
             print("## Module")
             print()
@@ -191,7 +211,8 @@ def print_report(path):
 
     print("## Block table")
     print()
-    print("| block | type | size | RAM range | access end | file payload | nonzero | sha256 prefix |")
+    print("| block | type | size | RAM range | access end | "
+          "file payload | nonzero | sha256 prefix |")
     print("| ---: | --- | ---: | --- | --- | --- | ---: | --- |")
     for block in blocks:
         print("| "

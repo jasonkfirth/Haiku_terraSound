@@ -25,6 +25,8 @@
         - headset jack/button policy
 */
 
+#include <OS.h>
+
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -91,8 +93,11 @@ typedef struct i2c_ioctl_exec {
 enum {
 	RT5645_SPK_VOL = 0x01,
 	RT5645_HP_VOL = 0x02,
+	RT5645_SPK_FUNC_LIM = 0x14,
 	RT5645_DAC1_DIG_VOL = 0x19,
+	RT5645_AD_DA_MIXER = 0x29,
 	RT5645_STO_DAC_MIXER = 0x2a,
+	RT5650_A_DAC_SOUR = 0x2d,
 	RT5645_HPOMIXL_CTRL = 0x40,
 	RT5645_HPOMIXR_CTRL = 0x42,
 	RT5645_HPO_MIXER = 0x45,
@@ -109,17 +114,27 @@ enum {
 	RT5645_I2S1_SDP = 0x70,
 	RT5645_ADDA_CLK1 = 0x73,
 	RT5645_TDM_CTRL_1 = 0x77,
+	RT5645_TDM_CTRL_2 = 0x78,
+	RT5650_TDM_CTRL_4 = 0x7a,
 	RT5645_GLB_CLK = 0x80,
 	RT5645_PLL_CTRL1 = 0x81,
 	RT5645_PLL_CTRL2 = 0x82,
 	RT5645_ASRC_1 = 0x83,
 	RT5645_ASRC_2 = 0x84,
 	RT5645_ASRC_4 = 0x8a,
+	RT5645_CLSD_OC_CTRL = 0x8c,
+	RT5645_CLSD_OUTPUT_MODE = 0x8d,
 	RT5645_DEPOP_M1 = 0x8e,
 	RT5645_DEPOP_M2 = 0x8f,
 	RT5645_DEPOP_M3 = 0x90,
 	RT5645_CHARGE_PUMP = 0x91,
+	RT5645_PV_DET_SPK_GAIN = 0x92,
+	RT5645_CLSD_OUT_CTRL = 0xa0,
+	RT5645_EQ_CTRL2 = 0xb1,
+	RT5645_SV_ZCD1 = 0xd9,
+	RT5645_SV_ZCD2 = 0xda,
 	RT5650_PRIV_VENDOR = 0xf6,
+	RT5645_GEN_CTRL3 = 0xfc,
 	RT5650_IL_CMD3 = 0xdd,
 	RT5645_VENDOR_ID = 0xfd,
 	RT5645_VENDOR_ID1 = 0xfe,
@@ -140,8 +155,11 @@ struct register_name {
 static const register_name kRegisterNames[] = {
 	{ RT5645_SPK_VOL, "SPK_VOL" },
 	{ RT5645_HP_VOL, "HP_VOL" },
+	{ RT5645_SPK_FUNC_LIM, "SPK_FUNC_LIM" },
 	{ RT5645_DAC1_DIG_VOL, "DAC1_DIG_VOL" },
+	{ RT5645_AD_DA_MIXER, "AD_DA_MIXER" },
 	{ RT5645_STO_DAC_MIXER, "STO_DAC_MIXER" },
+	{ RT5650_A_DAC_SOUR, "A_DAC_SOUR" },
 	{ RT5645_HPOMIXL_CTRL, "HPOMIXL_CTRL" },
 	{ RT5645_HPOMIXR_CTRL, "HPOMIXR_CTRL" },
 	{ RT5645_HPO_MIXER, "HPO_MIXER" },
@@ -158,17 +176,27 @@ static const register_name kRegisterNames[] = {
 	{ RT5645_I2S1_SDP, "I2S1_SDP" },
 	{ RT5645_ADDA_CLK1, "ADDA_CLK1" },
 	{ RT5645_TDM_CTRL_1, "TDM_CTRL_1" },
+	{ RT5645_TDM_CTRL_2, "TDM_CTRL_2" },
+	{ RT5650_TDM_CTRL_4, "TDM_CTRL_4" },
 	{ RT5645_GLB_CLK, "GLB_CLK" },
 	{ RT5645_PLL_CTRL1, "PLL_CTRL1" },
 	{ RT5645_PLL_CTRL2, "PLL_CTRL2" },
 	{ RT5645_ASRC_1, "ASRC_1" },
 	{ RT5645_ASRC_2, "ASRC_2" },
 	{ RT5645_ASRC_4, "ASRC_4" },
+	{ RT5645_CLSD_OC_CTRL, "CLSD_OC_CTRL" },
+	{ RT5645_CLSD_OUTPUT_MODE, "CLSD_OUTPUT_MODE" },
 	{ RT5645_DEPOP_M1, "DEPOP_M1" },
 	{ RT5645_DEPOP_M2, "DEPOP_M2" },
 	{ RT5645_DEPOP_M3, "DEPOP_M3" },
 	{ RT5645_CHARGE_PUMP, "CHARGE_PUMP" },
+	{ RT5645_PV_DET_SPK_GAIN, "PV_DET_SPK_GAIN" },
+	{ RT5645_CLSD_OUT_CTRL, "CLSD_OUT_CTRL" },
+	{ RT5645_EQ_CTRL2, "EQ_CTRL2" },
+	{ RT5645_SV_ZCD1, "SV_ZCD1" },
+	{ RT5645_SV_ZCD2, "SV_ZCD2" },
 	{ RT5650_PRIV_VENDOR, "RT5650_PRIV_VENDOR" },
+	{ RT5645_GEN_CTRL3, "GEN_CTRL3" },
 	{ RT5650_IL_CMD3, "RT5650_IL_CMD3" },
 	{ RT5645_VENDOR_ID, "VENDOR_ID" },
 	{ RT5645_VENDOR_ID1, "VENDOR_ID1" },
@@ -178,8 +206,11 @@ static const register_name kRegisterNames[] = {
 static const uint8_t kDumpRegisters[] = {
 	RT5645_SPK_VOL,
 	RT5645_HP_VOL,
+	RT5645_SPK_FUNC_LIM,
 	RT5645_DAC1_DIG_VOL,
+	RT5645_AD_DA_MIXER,
 	RT5645_STO_DAC_MIXER,
+	RT5650_A_DAC_SOUR,
 	RT5645_HPOMIXL_CTRL,
 	RT5645_HPOMIXR_CTRL,
 	RT5645_HPO_MIXER,
@@ -196,17 +227,32 @@ static const uint8_t kDumpRegisters[] = {
 	RT5645_I2S1_SDP,
 	RT5645_ADDA_CLK1,
 	RT5645_TDM_CTRL_1,
+	RT5645_TDM_CTRL_2,
+	RT5650_TDM_CTRL_4,
 	RT5645_GLB_CLK,
 	RT5645_PLL_CTRL1,
 	RT5645_PLL_CTRL2,
 	RT5645_ASRC_1,
 	RT5645_ASRC_2,
 	RT5645_ASRC_4,
+	/*
+	    Linux leaves these class-D protection and output-mode registers at
+	    their silicon defaults. Reading them is nevertheless useful when the
+	    public DAPM route is correct but the physical speakers remain silent.
+	*/
+	RT5645_CLSD_OC_CTRL,
+	RT5645_CLSD_OUTPUT_MODE,
 	RT5645_DEPOP_M1,
 	RT5645_DEPOP_M2,
 	RT5645_DEPOP_M3,
 	RT5645_CHARGE_PUMP,
+	RT5645_PV_DET_SPK_GAIN,
+	RT5645_CLSD_OUT_CTRL,
+	RT5645_EQ_CTRL2,
+	RT5645_SV_ZCD1,
+	RT5645_SV_ZCD2,
 	RT5650_PRIV_VENDOR,
+	RT5645_GEN_CTRL3,
 	RT5650_IL_CMD3,
 	RT5645_VENDOR_ID,
 	RT5645_VENDOR_ID1,
@@ -484,7 +530,7 @@ apply_speaker_path(int fd, i2c_addr address)
 	if (status != 0)
 		return status;
 
-	usleep(10000);
+	snooze(10000);
 
 	status = checked_update(fd, address, RT5645_PWR_ANLG1, 0x4008, 0x4008,
 		"bias fast vref");
@@ -604,7 +650,7 @@ apply_headphone_path(int fd, i2c_addr address)
 	if (status != 0)
 		return status;
 
-	usleep(20000);
+	snooze(20000);
 
 	status = checked_update(fd, address, RT5645_DEPOP_M1, 0x0010, 0x0010,
 		"hp capless output");
@@ -626,7 +672,7 @@ apply_headphone_path(int fd, i2c_addr address)
 	if (status != 0)
 		return status;
 
-	usleep(90000);
+	snooze(90000);
 	return 0;
 }
 

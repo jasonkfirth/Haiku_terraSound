@@ -1,0 +1,12 @@
+# Project: Haiku Terra Sound; File: ruff.toml
+# Purpose: Strict Python checks without requiring a wholesale formatting migration.
+# Responsibilities: Select correctness, modernization and maintainability checks.
+# This file intentionally does NOT enforce conversion of existing percent formats.
+target-version = "py310"
+line-length = 100
+
+[lint]
+select = ["E", "F", "W", "I", "UP", "B", "A", "C4", "SIM", "PIE", "PLE", "PLW",
+          "RUF", "RET", "ARG", "PERF"]
+ignore = ["UP031"]
+# end of ruff.toml

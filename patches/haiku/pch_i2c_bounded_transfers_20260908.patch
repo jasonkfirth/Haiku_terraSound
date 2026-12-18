@@ -1,0 +1,328 @@
+--- a/src/add-ons/kernel/busses/i2c/pch/pch_i2c.cpp
++++ b/src/add-ons/kernel/busses/i2c/pch/pch_i2c.cpp
+@@ -1,4 +1,10 @@
+ /*
++ * Project: Haiku PCH I2C controller
++ * File: pch_i2c.cpp
++ * Purpose: Transfer I2C commands through the Intel DesignWare controller.
++ * Responsibilities: Serialize transfers, service interrupts, and bound waits.
++ * This file intentionally does not contain codec policy or platform match tables.
++ *
+  * Copyright 2020, Jérôme Duval, jerome.duval@gmail.com.
+  * Distributed under the terms of the MIT License.
+  */
+@@ -22,18 +28,37 @@
+ acpi_module_info* gACPI;
+ 
+ 
+-static void
++static status_t
+ enable_device(pch_i2c_sim_info* bus, bool enable)
+ {
+ 	uint32 status = enable ? 1 : 0;
+ 	for (int tries = 100; tries >= 0; tries--) {
+ 		write32(bus->registers + PCH_IC_ENABLE, status);
+ 		if ((read32(bus->registers + PCH_IC_ENABLE_STATUS) & 1) == status)
+-			return;
++			return B_OK;
+ 		snooze(25);
+ 	}
+ 
+ 	ERROR("enable_device failed\n");
++	return B_TIMED_OUT;
++}
++
++
++/*
++ * The bus mutex remains held by the caller. Disable interrupts before giving
++ * up ownership, and quiesce failed transfers so a late STOP cannot complete
++ * the next command. The original transfer error takes precedence.
++ */
++static status_t
++finish_command(pch_i2c_sim_info* bus, status_t status)
++{
++	write32(bus->registers + PCH_IC_INTR_MASK, 0);
++	if (status != B_OK) {
++		enable_device(bus, false);
++		read32(bus->registers + PCH_IC_CLR_INTR);
++	}
++	atomic_set(&bus->busy, 0);
++	return status;
+ }
+ 
+ 
+@@ -48,39 +73,48 @@
+ 		return B_UNHANDLED_INTERRUPT;
+ 
+ 	uint32 status = read32(bus->registers + PCH_IC_INTR_STAT);
++	if (status == 0)
++		return B_UNHANDLED_INTERRUPT;
++	/* DesignWare IC_CLR_* registers acknowledge on read, not on write. */
+ 	if ((status & PCH_IC_INTR_STAT_RX_UNDER) != 0)
+-		write32(bus->registers + PCH_IC_CLR_RX_UNDER, 0);
++		read32(bus->registers + PCH_IC_CLR_RX_UNDER);
+ 	if ((status & PCH_IC_INTR_STAT_RX_OVER) != 0)
+-		write32(bus->registers + PCH_IC_CLR_RX_OVER, 0);
++		read32(bus->registers + PCH_IC_CLR_RX_OVER);
+ 	if ((status & PCH_IC_INTR_STAT_TX_OVER) != 0)
+-		write32(bus->registers + PCH_IC_CLR_TX_OVER, 0);
++		read32(bus->registers + PCH_IC_CLR_TX_OVER);
+ 	if ((status & PCH_IC_INTR_STAT_RD_REQ) != 0)
+-		write32(bus->registers + PCH_IC_CLR_RD_REQ, 0);
++		read32(bus->registers + PCH_IC_CLR_RD_REQ);
+ 	if ((status & PCH_IC_INTR_STAT_TX_ABRT) != 0)
+-		write32(bus->registers + PCH_IC_CLR_TX_ABRT, 0);
++		read32(bus->registers + PCH_IC_CLR_TX_ABRT);
+ 	if ((status & PCH_IC_INTR_STAT_RX_DONE) != 0)
+-		write32(bus->registers + PCH_IC_CLR_RX_DONE, 0);
++		read32(bus->registers + PCH_IC_CLR_RX_DONE);
+ 	if ((status & PCH_IC_INTR_STAT_ACTIVITY) != 0)
+-		write32(bus->registers + PCH_IC_CLR_ACTIVITY, 0);
++		read32(bus->registers + PCH_IC_CLR_ACTIVITY);
+ 	if ((status & PCH_IC_INTR_STAT_STOP_DET) != 0)
+-		write32(bus->registers + PCH_IC_CLR_STOP_DET, 0);
++		read32(bus->registers + PCH_IC_CLR_STOP_DET);
+ 	if ((status & PCH_IC_INTR_STAT_START_DET) != 0)
+-		write32(bus->registers + PCH_IC_CLR_START_DET, 0);
++		read32(bus->registers + PCH_IC_CLR_START_DET);
+ 	if ((status & PCH_IC_INTR_STAT_GEN_CALL) != 0)
+-		write32(bus->registers + PCH_IC_CLR_GEN_CALL, 0);
++		read32(bus->registers + PCH_IC_CLR_GEN_CALL);
+ 
+ 	TRACE("pch_i2c_interrupt_handler %" B_PRIx32 "\n", status);
+ 
+ 	if ((status & ~PCH_IC_INTR_STAT_ACTIVITY) == 0)
+ 		return handled;
+-	/*if ((status & PCH_IC_INTR_STAT_TX_ABRT) != 0)
+-		tx error */
++	if ((status & PCH_IC_INTR_STAT_TX_ABRT) != 0) {
++		atomic_set(&bus->error, B_IO_ERROR);
++		atomic_set(&bus->busy, 0);
++		ConditionVariable::NotifyAll(&bus->readwait, B_IO_ERROR);
++		ConditionVariable::NotifyAll(&bus->writewait, B_IO_ERROR);
++		ConditionVariable::NotifyAll(&bus->busy, B_IO_ERROR);
++		return handled;
++	}
+ 	if ((status & PCH_IC_INTR_STAT_RX_FULL) != 0)
+ 		ConditionVariable::NotifyAll(&bus->readwait, B_OK);
+ 	if ((status & PCH_IC_INTR_STAT_TX_EMPTY) != 0)
+ 		ConditionVariable::NotifyAll(&bus->writewait, B_OK);
+ 	if ((status & PCH_IC_INTR_STAT_STOP_DET) != 0) {
+-		bus->busy = 0;
++		atomic_set(&bus->busy, 0);
+ 		ConditionVariable::NotifyAll(&bus->busy, B_OK);
+ 	}
+ 
+@@ -108,8 +142,13 @@
+ 	CALLED();
+ 	pch_i2c_sim_info* bus = (pch_i2c_sim_info*)cookie;
+ 
++	if (bus == NULL || (cmdLength > 0 && cmdBuffer == NULL)
++		|| (dataLength > 0 && dataBuffer == NULL))
++		return B_BAD_VALUE;
++
+ 	if (atomic_test_and_set(&bus->busy, 1, 0) != 0)
+ 		return B_BUSY;
++	atomic_set(&bus->error, B_OK);
+ 
+ 	TRACE("exec_command: acquired busy flag\n");
+ 
+@@ -122,13 +161,14 @@
+ 	}
+ 
+ 	if ((status & PCH_IC_STATUS_ACTIVITY) != 0) {
+-		bus->busy = 0;
+-		return B_BUSY;
++		return finish_command(bus, B_BUSY);
+ 	}
+ 
+ 	TRACE("exec_command: write slave address\n");
+ 
+-	enable_device(bus, false);
++	status_t enableStatus = enable_device(bus, false);
++	if (enableStatus != B_OK)
++		return finish_command(bus, enableStatus);
+ 	write32(bus->registers + PCH_IC_CON,
+ 		read32(bus->registers + PCH_IC_CON) & ~PCH_IC_CON_10BIT_ADDR_MASTER);
+ 	write32(bus->registers + PCH_IC_TAR, slaveAddress);
+@@ -136,10 +176,13 @@
+ 	write32(bus->registers + PCH_IC_INTR_MASK, 0);
+ 	read32(bus->registers + PCH_IC_CLR_INTR);
+ 
+-	enable_device(bus, true);
++	enableStatus = enable_device(bus, true);
++	if (enableStatus != B_OK)
++		return finish_command(bus, enableStatus);
+ 
+ 	read32(bus->registers + PCH_IC_CLR_INTR);
+-	write32(bus->registers + PCH_IC_INTR_MASK, PCH_IC_INTR_STAT_TX_EMPTY);
++	/* No TX_EMPTY waiter is used here; enabling it causes an interrupt storm. */
++	const bigtime_t deadline = system_time() + 500000;
+ 
+ 	// wait for write
+ 	// wait_lock
+@@ -151,11 +194,10 @@
+ 		if (cmdLength > txLimit) {
+ 			ERROR("exec_command can't write, cmd too long %" B_PRIuSIZE
+ 				" (max %d)\n", cmdLength, txLimit);
+-			bus->busy = 0;
+-			return B_BAD_VALUE;
++			return finish_command(bus, B_BAD_VALUE);
+ 		}
+ 
+-		uint8* buffer = (uint8*)cmdBuffer;
++		const uint8* buffer = static_cast<const uint8*>(cmdBuffer);
+ 		for (size_t i = 0; i < cmdLength; i++) {
+ 			uint32 cmd = buffer[i];
+ 			if (i == cmdLength - 1 && dataLength == 0 && IS_STOP_OP(op))
+@@ -191,24 +233,27 @@
+ 
+ 		// here read the data if needed
+ 		while (IS_READ_OP(op) && (txLimit == 0 || i == dataLength)) {
+-			write32(bus->registers + PCH_IC_INTR_MASK,
+-				PCH_IC_INTR_STAT_RX_FULL);
+-
+-			// sleep until wake up by intr handler
+ 			struct ConditionVariable condition;
+ 			condition.Publish(&bus->readwait, "pch_i2c");
+ 			ConditionVariableEntry variableEntry;
+-			status_t status = variableEntry.Wait(&bus->readwait,
+-				B_RELATIVE_TIMEOUT, 500000L);
++			condition.Add(&variableEntry);
++			write32(bus->registers + PCH_IC_INTR_MASK,
++				PCH_IC_INTR_STAT_RX_FULL | PCH_IC_INTR_STAT_TX_ABRT);
++			/* Subscribe before checking state so an early IRQ cannot be lost. */
++			status_t waitStatus = B_OK;
++			if (read32(bus->registers + PCH_IC_RXFLR) == 0
++				&& atomic_get(&bus->error) == B_OK)
++				waitStatus = variableEntry.Wait(B_ABSOLUTE_TIMEOUT, deadline);
+ 			condition.Unpublish();
+-			if (status != B_OK)
++			if (atomic_get(&bus->error) != B_OK)
++				return finish_command(bus, atomic_get(&bus->error));
++			if (waitStatus != B_OK)
+ 				ERROR("exec_command timed out waiting for read\n");
+ 			uint32 rxBytes = read32(bus->registers + PCH_IC_RXFLR);
+ 			if (rxBytes == 0) {
+ 				ERROR("exec_command timed out reading %" B_PRIuSIZE " bytes\n",
+ 					dataLength - readPos);
+-				bus->busy = 0;
+-				return B_ERROR;
++				return finish_command(bus, waitStatus != B_OK ? waitStatus : B_ERROR);
+ 			}
+ 			for (; rxBytes > 0; rxBytes--) {
+ 				uint32 read = read32(bus->registers + PCH_IC_DATA_CMD);
+@@ -229,28 +274,35 @@
+ 	}
+ 
+ 	status_t err = B_OK;
+-	if (IS_STOP_OP(op) && IS_WRITE_OP(op)) {
++	if (IS_STOP_OP(op)) {
+ 		TRACE("exec_command: waiting busy condition\n");
+-		while (bus->busy == 1) {
+-			write32(bus->registers + PCH_IC_INTR_MASK,
+-				PCH_IC_INTR_STAT_STOP_DET);
+-
+-			// sleep until wake up by intr handler
++		/*
++		 * Receiving the last byte does not complete a read transaction. Wait
++		 * for STOP too, so a late abort is observed before the next command
++		 * can disable the controller and clear its pending status. Data and
++		 * STOP share one deadline, including any spurious wakeups.
++		 */
++		while (atomic_get(&bus->busy) == 1) {
+ 			struct ConditionVariable condition;
+ 			condition.Publish(&bus->busy, "pch_i2c");
+ 			ConditionVariableEntry variableEntry;
+-			err = variableEntry.Wait(&bus->busy, B_RELATIVE_TIMEOUT,
+-				500000L);
++			condition.Add(&variableEntry);
++			write32(bus->registers + PCH_IC_INTR_MASK,
++				PCH_IC_INTR_STAT_STOP_DET | PCH_IC_INTR_STAT_TX_ABRT);
++			if (atomic_get(&bus->busy) == 1)
++				err = variableEntry.Wait(B_ABSOLUTE_TIMEOUT, deadline);
+ 			condition.Unpublish();
+-			if (err != B_OK)
++			if (err != B_OK) {
+ 				ERROR("exec_command timed out waiting for busy\n");
++				break;
++			}
+ 		}
+ 	}
+ 	TRACE("exec_command: processing done\n");
+ 
+-	bus->busy = 0;
+-
+-	return err;
++	if (atomic_get(&bus->error) != B_OK)
++		err = atomic_get(&bus->error);
++	return finish_command(bus, err);
+ }
+ 
+ 
+@@ -396,10 +448,14 @@
+ 	status_t status = B_OK;
+ 
+ 	driver_module_info* driver;
+-	pch_i2c_sim_info* bus;
++	pch_i2c_sim_info* bus = NULL;
+ 	device_node* parent = gDeviceManager->get_parent_node(node);
+-	gDeviceManager->get_driver(parent, &driver, (void**)&bus);
++	if (parent == NULL)
++		return B_NO_INIT;
++	status = gDeviceManager->get_driver(parent, &driver, (void**)&bus);
+ 	gDeviceManager->put_node(parent);
++	if (status != B_OK || bus == NULL)
++		return status != B_OK ? status : B_NO_INIT;
+ 
+ 	TRACE_ALWAYS("init_bus() addr 0x%" B_PRIxPHYSADDR " size 0x%" B_PRIx64
+ 		" irq 0x%" B_PRIx32 "\n", bus->base_addr, bus->map_size, bus->irq);
+@@ -408,6 +464,8 @@
+ 		bus->base_addr, bus->map_size, B_ANY_KERNEL_ADDRESS,
+ 		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA,
+ 		(void **)&bus->registers);
++	if (bus->registersArea < B_OK)
++		return bus->registersArea;
+ 
+ 	// init bus
+ 	uint32 version = read32(bus->registers + PCH_IC_COMP_VERSION);
+@@ -443,7 +501,9 @@
+ 		" 0x%04" B_PRIx16 " 0x%08" B_PRIx32 "\n", bus->ss_hcnt, bus->ss_lcnt,
+ 		bus->fs_hcnt, bus->fs_lcnt, bus->sda_hold_time);
+ 
+-	enable_device(bus, false);
++	status = enable_device(bus, false);
++	if (status != B_OK)
++		goto err;
+ 
+ 	write32(bus->registers + PCH_IC_SS_SCL_HCNT, bus->ss_hcnt);
+ 	write32(bus->registers + PCH_IC_SS_SCL_LCNT, bus->ss_lcnt);
+@@ -503,9 +563,12 @@
+ {
+ 	pch_i2c_sim_info* bus = (pch_i2c_sim_info*)bus_cookie;
+ 
+-	mutex_destroy(&bus->lock);
++	/* Stop interrupt delivery before removing the handler and its mapping. */
++	write32(bus->registers + PCH_IC_INTR_MASK, 0);
+ 	remove_io_interrupt_handler(bus->irq,
+ 		(interrupt_handler)pch_i2c_interrupt_handler, bus);
++	enable_device(bus, false);
++	mutex_destroy(&bus->lock);
+ 	if (bus->registersArea >= 0)
+ 		delete_area(bus->registersArea);
+ 
+@@ -537,7 +600,7 @@
+ 		uninit_bus,
+ 		NULL,	// register child devices
+ 		NULL,	// rescan
+-		NULL, 	// device removed
++		NULL,	// device removed
+ 	},
+ 
+ 	set_sim,
+@@ -554,3 +617,5 @@
+ 	(module_info* )&sPchI2cDeviceModule,
+ 	NULL
+ };
++
++/* end of pch_i2c.cpp */

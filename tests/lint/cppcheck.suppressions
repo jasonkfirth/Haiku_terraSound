@@ -1,0 +1,20 @@
+// Project: Haiku Terra Sound; File: cppcheck.suppressions
+// Purpose: Preserve C API layouts and the existing declaration style during lint.
+// Responsibilities: Document narrow exceptions; does NOT suppress runtime errors.
+// These records are initialized with aggregates, memset or calloc, not constructors.
+uninitMemberVarNoCtor
+// Callback prototypes must match Haiku's function tables exactly.
+constParameterCallback
+// Preserve legacy C-style pointer notation outside the strictly compiled audio core.
+// dangerousTypeCast stays enabled and its findings must be fixed explicitly.
+cstyleCast
+// Haiku uses declarations at function entry, including goto-based cleanup paths.
+variableScope
+// Retain the imported snet buffer interface and its matching header declarations.
+constParameterPointer:*snet_buffer.cpp
+// Read-only API parameters in the imported bus/device interfaces.
+constParameterPointer:*pch_i2c.cpp
+constParameterPointer:*h2generic.cpp
+// Required slots in the native thread creation ABI, passed to libroot/kernel.
+unusedStructMember:*terra_thread_smoke.cpp
+// end of cppcheck.suppressions

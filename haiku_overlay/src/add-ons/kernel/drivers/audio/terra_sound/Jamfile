@@ -1,8 +1,25 @@
+# Haiku Terra Sound
+#
+# Build the RT5650 codec path and the Intel SST/LPE ACPI resource owner into
+# separate kernel add-ons. PCM buffer setup loads the installed SST firmware.
+
 SubDir HAIKU_TOP src add-ons kernel drivers audio terra_sound ;
 
 UsePrivateKernelHeaders ;
 UsePrivateHeaders i2c ;
+UsePrivateHeaders audio ;
+UsePrivateSystemHeaders ;
 
 KernelAddon terra_sound :
 	TerraSound.cpp
+	TerraFirmwareFile.cpp
+	TerraRt5650Codec.cpp
+	TerraSstLpeClient.cpp
 ;
+
+KernelAddon terra_sst_lpe :
+	TerraSstLpe.cpp
+	TerraSstLpeModule.cpp
+;
+
+# end of Jamfile

@@ -73,6 +73,6 @@ if ($null -eq $built) {
 
 New-Item -ItemType Directory -Force -Path $outRoot | Out-Null
 Copy-Item -LiteralPath $built.FullName -Destination (Join-Path $outRoot "terra_sound_probe") -Force
-Write-Host "Driver artifact: $(Join-Path $outRoot "terra_sound_probe")"
+Write-Information -InformationAction Continue -MessageData "Driver artifact: $(Join-Path $outRoot "terra_sound_probe")"
 
 # end of build_haiku_audio_probe.ps1
